@@ -8,7 +8,7 @@
 #include <ostream>
 #include <string>
 
-#include "CodeGen.hpp"
+#include "codegen/CodeGen.hpp"
 
 /// The powers of ten, by which a numeric with so many digits behind the point is multiplied to be stored as an integer
 static constexpr uint64_t numericShifts[19] = {

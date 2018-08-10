@@ -1,6 +1,6 @@
 // The values of strings and the strings of values: integers, numerics, dates and timestamps
 
-#include "LegacyTypes.hpp"
+#include "foundations/LegacyTypes.hpp"
 
 #include <cstdint>
 #include <cstdio>
