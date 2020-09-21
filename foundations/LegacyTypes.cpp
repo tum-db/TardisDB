@@ -257,3 +257,20 @@ void printTimestamp(uint64_t raw)
     writeTimestamp(text, sizeof(text), raw, 1);
     fputs(text, stdout);
 }
+
+void printText(uintptr_t *raw)
+{
+    uintptr_t startPointer = raw[0];
+
+    if (0 == (startPointer >> (8*sizeof(uintptr_t)-1))) {
+        const uint8_t * data = reinterpret_cast<const uint8_t *>(raw);
+        size_t len = data[0];
+        printf("%.*s",len,&data[1]);
+    } else {
+        startPointer ^= static_cast<uintptr_t>(1) << (8*sizeof(uintptr_t)-1);
+        uintptr_t endPointer = raw[1];
+        size_t len = endPointer - startPointer;
+        printf("%.*s",len,startPointer);
+    }
+
+}
