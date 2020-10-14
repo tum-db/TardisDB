@@ -2,27 +2,20 @@
 // Created by Blum Thomas on 2020-06-28.
 //
 
-#ifndef PROTODB_PARSERRESULT_HPP
-#define PROTODB_PARSERRESULT_HPP
+#ifndef PROTODB_PARSINGCONTEXT_HPP
+#define PROTODB_PARSINGCONTEXT_HPP
 
 #include <vector>
 #include <string>
 
 namespace tardisParser {
+
     struct ColumnSpec {
         std::string name;
         std::string type;
         size_t length;
         size_t precision;
         bool nullable;
-    };
-    struct CreateTableStatement {
-        std::string tableName;
-        std::vector<ColumnSpec> columns;
-    };
-    struct CreateBranchStatement {
-        std::string branchName;
-        std::string parentBranchName;
     };
     struct Table {
         std::string name;
@@ -32,6 +25,15 @@ namespace tardisParser {
     struct Column {
         std::string name;
         std::string table;
+    };
+
+    struct CreateTableStatement {
+        std::string tableName;
+        std::vector<ColumnSpec> columns;
+    };
+    struct CreateBranchStatement {
+        std::string branchName;
+        std::string parentBranchName;
     };
     struct SelectStatement {
         std::vector<Column> projections;
@@ -56,7 +58,7 @@ namespace tardisParser {
 
     using BindingAttribute = std::pair<std::string, std::string>; // bindingName and attribute
 
-    struct SQLParserResult {
+    struct ParsingContext {
 
         enum OpType : unsigned int {
             Select, Insert, Update, Delete, CreateTable, CreateBranch
@@ -69,8 +71,8 @@ namespace tardisParser {
         UpdateStatement *updateStmt;
         DeleteStatement *deleteStmt;
 
-        SQLParserResult() {}
-        ~SQLParserResult() {
+        ParsingContext() {}
+        ~ParsingContext() {
             switch (opType) {
                 case Select:
                     delete selectStmt;
@@ -95,4 +97,4 @@ namespace tardisParser {
     };
 }
 
-#endif //PROTODB_PARSERRESULT_HPP
+#endif //PROTODB_PARSINGCONTEXT_HPP
