@@ -6,7 +6,7 @@
 #include <cstdio>
 #include <string>
 
-#include <llvm/IR/TypeBuilder.h>
+#include "codegen/LLVMCompat.hpp"
 
 namespace {
 
