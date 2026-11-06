@@ -38,4 +38,7 @@ cg_u64_t genCastStringToTimestampValueCall(cg_ptr8_t str, cg_size_t strLen);
 void printNumeric(unsigned len, unsigned precision, int64_t raw);
 void printDate(int32_t raw);
 void printTimestamp(uint64_t raw);
+/// The ISO formats of PostgreSQL: YYYY-MM-DD, YYYY-MM-DD HH:MM:SS[.mmm]
+std::string formatDate(uint32_t raw);
+std::string formatTimestamp(uint64_t raw);
 void printText(uintptr_t * ptr);

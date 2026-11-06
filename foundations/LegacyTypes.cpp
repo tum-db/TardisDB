@@ -258,6 +258,20 @@ void printTimestamp(uint64_t raw)
     fputs(text, stdout);
 }
 
+std::string formatDate(uint32_t raw)
+{
+    char text[64];
+    writeDate(text, sizeof(text), raw);
+    return text;
+}
+
+std::string formatTimestamp(uint64_t raw)
+{
+    char text[96];
+    writeTimestamp(text, sizeof(text), raw, 2);
+    return text;
+}
+
 void printText(uintptr_t *raw)
 {
     uintptr_t startPointer = raw[0];
