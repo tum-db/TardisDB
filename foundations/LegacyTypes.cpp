@@ -115,28 +115,11 @@ static uint64_t readInteger(const char * str, size_t length, bool & negative)
     return value;
 }
 
-uint64_t castStringToUnsignedLongIntegerValue(const char * str, size_t strLen)
-{
-    bool negative;
-    return readInteger(str, strLen, negative);
-}
-
 int32_t castStringToIntegerValue(const char * str, size_t strLen)
 {
     bool negative;
     const int64_t value = static_cast<int64_t>(readInteger(str, strLen, negative));
     return static_cast<int32_t>(negative ? -value : value);
-}
-
-cg_u64_t genCastStringToUnsignedLongIntegerValueCall(cg_ptr8_t str, cg_size_t strLen)
-{
-    auto & codeGen = getThreadLocalCodeGen();
-    auto & context = codeGen.getLLVMContext();
-
-    llvm::FunctionType * funcTy = llvm::TypeBuilder<uint64_t (const char *, size_t), false>::get(context);
-    llvm::CallInst * result = codeGen.CreateCall(&castStringToIntegerValue, funcTy, {str, strLen});
-
-    return cg_u64_t( llvm::cast<llvm::Value>(result) );
 }
 
 cg_i32_t genCastStringToIntegerValueCall(cg_ptr8_t str, cg_size_t strLen)

@@ -20,7 +20,6 @@ static constexpr uint64_t numericShifts[19] = {
 
 // strings as values; errors are exceptions
 int32_t castStringToIntegerValue(const char * str, size_t strLen);
-uint64_t castStringToUnsignedLongIntegerValue(const char * str, size_t strLen);
 int64_t castStringToNumericValue(const char * str, size_t strLen, unsigned len, unsigned precision);
 /// The Julian day number of a date
 uint32_t castStringToDateValue(const char * str, uint32_t strLen);
@@ -29,7 +28,6 @@ uint64_t castStringToTimestampValue(const char * str, uint32_t strLen);
 
 // calls of them in generated code
 cg_i32_t genCastStringToIntegerValueCall(cg_ptr8_t str, cg_size_t strLen);
-cg_u64_t genCastStringToUnsignedLongIntegerValueCall(cg_ptr8_t str, cg_size_t strLen);
 cg_i64_t genCastStringToNumericValueCall(cg_ptr8_t str, cg_size_t strLen, cg_unsigned_t len, cg_unsigned_t precision);
 cg_u32_t genCastStringToDateValueCall(cg_ptr8_t str, cg_size_t strLen);
 cg_u64_t genCastStringToTimestampValueCall(cg_ptr8_t str, cg_size_t strLen);
