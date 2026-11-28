@@ -239,6 +239,17 @@ public:
         _translated.push( std::make_unique<Physical::Expressions::Random>() );
     }
 
+    void visit(Logical::Expressions::Coalesce & exp)
+    {
+        std::vector<physical_expression_op_t> arguments;
+        for (auto & argument : exp._arguments) {
+            argument->accept(*this);
+            arguments.push_back(std::move(_translated.top()));
+            _translated.pop();
+        }
+        _translated.push(std::make_unique<Physical::Expressions::Coalesce>(exp.getType(), std::move(arguments)));
+    }
+
 private:
     std::stack<physical_expression_op_t> _translated;
 };
@@ -483,6 +494,14 @@ public:
             }
         }
 
+        if (!op._nullExtended.empty()) {
+            // an outer join: the hash table of the right side, which the tuples of the left side probe
+            for (auto & pair : joinPairs) std::swap(pair.first, pair.second);
+            auto join = std::make_unique<Physical::HashJoin>(op, std::move(rightChild), std::move(leftChild), std::move(joinPairs), _queryContext, true);
+            join->setOuter();
+            _translated.push(std::move(join));
+            return;
+        }
         if (op._method == Logical::Join::Method::Hash && indexJoin() &&
             tryIndexJoin(op, leftChild, rightChild, joinPairs)) {
             return;

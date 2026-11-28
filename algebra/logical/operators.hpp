@@ -256,6 +256,9 @@ public:
 
     join_expr_vec_t _joinExprVec;
 
+    /// LEFT OUTER JOIN: each tuple of the left side also without a match, with NULL for the right side's attributes, which it produces as these nullable ones
+    std::vector<std::pair<iu_p_t, iu_p_t>> _nullExtended;
+
     Join(std::unique_ptr<Operator> left, std::unique_ptr<Operator> right, join_expr_vec_t joinExprVec, Method method) :
             BinaryOperator(std::move(left), std::move(right)),
             _method(method),
@@ -447,10 +450,10 @@ protected:
 // Aggregation operator
 
 /// GROUP BY: a group per value of the keys (NULLs are one group), each with aggregates of its tuples, which
-/// skip NULLs; without keys one group, also of no tuples
+/// skip NULLs (array_agg keeps them); without keys one group, also of no tuples
 class Aggregation : public UnaryOperator {
 public:
-    enum class Function { CountAll, Count, Sum, Avg, Min, Max };
+    enum class Function { CountAll, Count, Sum, Avg, Min, Max, ArrayAgg };
 
     struct Key {
         iu_p_t input;

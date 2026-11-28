@@ -582,6 +582,27 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
 {
     if (exp_op_t e = linearAlgebraFunction(n)) return e;
     const std::string & name = n.name;
+    if (name == "coalesce") {
+        // the common type of the arguments, which constants (and NULL) take
+        if (n.children.empty()) throw semantic_sql_error("function coalesce takes at least one argument");
+        SqlType common = Sql::getUnknownTy();
+        auto unify = [&](SqlType t) {
+            if (t.typeID == TypeID::UnknownID) return;
+            if (common.typeID == TypeID::UnknownID) { common = t; return; }
+            if (!commonType(common, t, common)) throw semantic_sql_error("COALESCE types " + typeText(common) + " and " + typeText(t) + " cannot be matched");
+        };
+        for (auto & c : n.children) if (!isLiteral(c)) unify(analyse(c)->getType());
+        for (auto & c : n.children) {
+            if (!isLiteral(c)) continue;
+            const SqlType own = literalType(c);
+            if (common.typeID == TypeID::UnknownID || (isNumber(common) && isNumber(own))) unify(own);
+        }
+        if (common.typeID == TypeID::UnknownID) common = Sql::getTextTy();
+        common = Sql::toNullableTy(common);
+        std::vector<exp_op_t> arguments;
+        for (auto & c : n.children) arguments.push_back(coerce(analyse(c, &common), common, "COALESCE"));
+        return std::make_unique<Expressions::Coalesce>(common, std::move(arguments));
+    }
     const size_t argc = n.children.size();
     auto arity = [&](size_t low, size_t high) {
         if (argc < low || argc > high) throw semantic_sql_error("function " + name + " takes " + std::to_string(low) +

@@ -75,6 +75,11 @@ void ArrayFunction::accept(ExpressionVisitor & visitor)
     visitor.visit(*this);
 }
 
+void Coalesce::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
 void Random::accept(ExpressionVisitor & visitor)
 {
     visitor.visit(*this);

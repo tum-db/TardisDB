@@ -208,7 +208,13 @@ Queries may start with `WITH [RECURSIVE]` and combine `SELECT`s with `UNION`, `I
 query without `FROM`; their arguments are constant expressions, and `TableFunctions::add` registers more
 (`test/table_function_test.cpp`). `generate_series(start, stop [, step])` of integers, bigints and
 numerics is one (`test/series_test.cpp`). Subqueries in `FROM` (`(SELECT ...) [AS] s [(a, b)]`, also
-without an alias and nested) are parts of the plan of the query that reads them; `LIMIT` and `OFFSET` end any query, `INSERT INTO t [(columns)] SELECT ...` inserts its rows (in the plan of the query, unless it reads `t` or is a `WITH`, set operation, `ORDER BY` or `LIMIT`), `*` may
+without an alias and nested) are parts of the plan of the query that reads them, those with `ORDER BY`, `LIMIT`,
+set operations or `WITH` run before it into temporary tables, and uncorrelated scalar subqueries (`(SELECT max(v) FROM t)`)
+are computed before it as constants; a query in parentheses and a step of a recursive query that is a `WITH` statement
+are queries too; `[INNER] JOIN ... ON` and `CROSS JOIN` join as a list of `FROM`, `LEFT` and `RIGHT [OUTER] JOIN` of two
+relations on equalities null-extend in a hash join, `FROM t AS a` names a relation, `t.*` selects its columns,
+`coalesce` gives the first argument that is not NULL, and `array_agg` collects values (arrays into one more dimension;
+`test/subquery_join_test.cpp`); `LIMIT` and `OFFSET` end any query, `INSERT INTO t [(columns)] SELECT ...` inserts its rows (in the plan of the query, unless it reads `t` or is a `WITH`, set operation, `ORDER BY` or `LIMIT`), `*` may
 stand among other items of the select list, `random()` gives a number in [0, 1) per row, and `CREATE
 TABLE IF NOT EXISTS` leaves an existing table (`test/script_syntax_test.cpp`).
 Arrays of numbers have linear algebra (`**` for matrix products, `transpose`,
@@ -287,6 +293,9 @@ authentication.
 Statements end with `;` and may span several lines. The arrow keys scroll through earlier statements,
 which are kept in `~/.tardisdb_history`. `\?` lists the backslash commands: `\q` (quit), `\i FILE`
 (execute a file), `\d` and `\d TABLE` (tables and their columns), `\b` (branches) and `\timing`.
+`\set repeat N` runs each query N times (showing the rows of the last run), and `\record FILE FIELDS` appends the times
+of the next statement to a CSV file: the fields, then the least, greatest, median, relative median absolute deviation,
+mean and deviation of the execution and compilation times of its runs, in seconds.
 
 ## TardisDB
 

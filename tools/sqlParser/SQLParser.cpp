@@ -77,6 +77,19 @@ namespace tardisParser {
         return value == word;
     }
 
+    /// LEFT|RIGHT [OUTER] JOIN after a relation (\p token: LEFT or RIGHT); \returns Whether the token began one
+    static bool outerJoin(Tokenizer & tokenizer, const Token & token, ParsingContext & context) {
+        if (isWordToken(token, "full")) throw syntactical_error("FULL OUTER JOIN is not supported");
+        if (!isWordToken(token, "left") && !isWordToken(token, "right")) return false;
+        if (!context.outerJoin.empty()) throw syntactical_error("one outer join per query is supported");
+        context.outerJoin = isWordToken(token, "left") ? "left" : "right";
+        Token next = tokenizer.next();
+        if (isWordToken(next, "outer")) next = tokenizer.next();
+        if (!isWordToken(next, "join")) throw syntactical_error("Expected JOIN, found '" + next.value + "'");
+        context.state = State::SelectFromSeparator;
+        return true;
+    }
+
     /// Reads an expression by precedence (as PostgreSQL: OR, AND, NOT, comparisons with IS, BETWEEN and
     /// IN, the other operators || @> <@ && ** and prefix @, + and -, * and /, ^, unary minus, subscripts);
     /// token() is then the first token after it
@@ -529,6 +542,13 @@ namespace tardisParser {
                         return over(std::move(call));
                     }
                 }
+                if (name.value.size() > 1 && name.value.back() == '.' && symbol(controlSymbols::star)) {
+                    // table.*: the columns of the table (in a select list)
+                    advance();
+                    Node n = make(Node::Kind::Column, "*", {});
+                    n.table = name.value.substr(0, name.value.size() - 1);
+                    return n;
+                }
                 Column column = columnOf(name.value);
                 Node n = make(Node::Kind::Column, column.name, {});
                 n.table = column.table;
@@ -537,6 +557,24 @@ namespace tardisParser {
             throw syntactical_error("Expected an expression, found '" + _token.value + "'");
         }
     };
+
+    /// The condition after ON of the outer join, of the relation it null-extends; the state after it by the token that follows
+    static void outerCondition(Tokenizer & tokenizer, ParsingContext & context) {
+        auto & relations = context.selectStmt->relations;
+        if (context.outerJoin.empty() || relations.size() < 2) throw syntactical_error("ON without LEFT JOIN or RIGHT JOIN");
+        ExpressionParser parser(tokenizer, tokenizer.next());
+        Node condition = parser.parse();
+        Table & extended = context.outerJoin == "left" ? relations.back() : relations[relations.size() - 2];
+        extended.nullExtended = true;
+        extended.on = std::make_shared<Node>(std::move(condition));
+        const Token end = parser.token();
+        if (end.hasType(Type::delimiter)) context.state = State::Done;
+        else if (end.equalsKeyword(Keyword::Where)) context.state = State::SelectWhere;
+        else if (end.equalsKeyword(Keyword::Group)) context.state = State::SelectGroup;
+        else if (end.equalsKeyword(Keyword::Having)) context.state = State::SelectHaving;
+        else if (end.equalsControlSymbol(controlSymbols::separator)) context.state = State::SelectFromSeparator;
+        else if (!outerJoin(tokenizer, end, context)) throw syntactical_error("Expected WHERE, GROUP, HAVING or the end after ON, found '" + end.value + "'");
+    }
 
     /// A constant without its cast ('5'::integer is 5, as TardisDB types constants by their context)
     static const Node & uncast(const Node & n) {
@@ -1959,6 +1997,8 @@ namespace tardisParser {
                 }
                 break;
             case State::SelectFromRelationName:
+                if (outerJoin(tokenizer, token, context)) break;
+                if (isWordToken(token, "on")) { outerCondition(tokenizer, context); break; }
                 if (token.equalsControlSymbol(controlSymbols::openBracket) &&
                     equalsIgnoreCase(context.selectStmt->relations.back().name, "diff")) {
                     // DIFF ( t VERSION a , t VERSION b )
@@ -1967,6 +2007,13 @@ namespace tardisParser {
                     context.state = SelectFromDiffBegin;
                 } else if (token.equalsKeyword(Keyword::Version)) {
                     context.state = SelectFromVersion;
+                } else if (isWordToken(token, "as")) {
+                    // table AS alias
+                    const Token & alias = tokenizer.next();
+                    if (alias.type != Type::identifier) throw syntactical_error("Expected an alias after AS, found '" + alias.value + "'");
+                    context.selectStmt->relations.back().alias = alias.value;
+                    context.selectStmt->relations.back().version = context.defaultBranch;
+                    context.state = State::SelectFromBindingName;
                 } else if (token.type == Type::identifier) {
                     context.selectStmt->relations.back().alias = token.value;
                     context.selectStmt->relations.back().version = context.defaultBranch;
@@ -2094,6 +2141,8 @@ namespace tardisParser {
                 }
                 break;
             case State::SelectFromTag:
+                if (outerJoin(tokenizer, token, context)) break;
+                if (isWordToken(token, "on")) { outerCondition(tokenizer, context); break; }
                 if (token.equalsKeyword(Keyword::Where)) {
                     context.state = State::SelectWhere;
                 } else if (token.equalsKeyword(Keyword::Group)) {
@@ -2102,6 +2151,11 @@ namespace tardisParser {
                     context.state = State::SelectHaving;
                 } else if (token.equalsControlSymbol(controlSymbols::separator)) {
                     context.state = State::SelectFromSeparator;
+                } else if (isWordToken(token, "as")) {
+                    const Token & alias = tokenizer.next();
+                    if (alias.type != Type::identifier) throw syntactical_error("Expected an alias after AS, found '" + alias.value + "'");
+                    context.selectStmt->relations.back().alias = alias.value;
+                    context.state = State::SelectFromBindingName;
                 } else if (token.type == Type::identifier) {
                     context.selectStmt->relations.back().alias = token.value;
                     context.state = State::SelectFromBindingName;
@@ -2110,6 +2164,8 @@ namespace tardisParser {
                 }
                 break;
             case State::SelectFromBindingName:
+                if (outerJoin(tokenizer, token, context)) break;
+                if (isWordToken(token, "on")) { outerCondition(tokenizer, context); break; }
                 if (token.equalsKeyword(Keyword::Where)) {
                     context.state = State::SelectWhere;
                 } else if (token.equalsKeyword(Keyword::Group)) {

@@ -190,6 +190,8 @@ namespace tardisParser {
         std::vector<std::string> versionSet;
         std::shared_ptr<SelectStatement> subquery;   // as semanticalAnalysis::Relation (set after parsing)
         std::vector<std::string> subqueryColumns;
+        bool nullExtended = false;                   // by an outer join with the other relation, on the condition
+        sqlExpressions::node_p_t on;
     };
     struct Column {
         std::string name;
@@ -315,6 +317,8 @@ namespace tardisParser {
         DropBranchStatement *dropBranchStmt;
         MergeBranchStatement *mergeBranchStmt;
         AlterTableStatement *alterTableStmt;
+
+        std::string outerJoin; // "left" or "right" between JOIN and its ON
 
         /// the branch of the relations a statement names without VERSION (a session's current branch)
         std::string defaultBranch = "master";

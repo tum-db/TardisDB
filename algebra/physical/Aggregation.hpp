@@ -20,9 +20,13 @@ namespace Physical {
 /// each worker aggregates into groups of its own, which are merged after the scan.
 class Aggregation : public UnaryOperator {
 public:
-    /// The runtime state: the sums of arrays and the arena of their results, and the groups of the workers
+    struct ArrayList;
+
+    /// The runtime state: the sums of arrays and the lists of array_agg, the arena of their results, and the groups of the workers
     struct State : public ExecutionResource {
         std::vector<std::unique_ptr<Native::Sql::Arrays::NumberArray>> arrays;
+        std::vector<std::unique_ptr<ArrayList>> lists;
+        std::vector<bool> arrayInputs;                    // per aggregate
         std::mutex arraysLatch;
         Native::Sql::Arrays::Arena * arena = nullptr;
         std::vector<Sql::SqlType> elementTypes;           // of the arrays, per aggregate

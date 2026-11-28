@@ -55,7 +55,7 @@ namespace semanticalAnalysis {
         return context.db.getTable(relation.name)->getColumnNames(context.db._branchMapping.at(relation.version));
     }
 
-    /// Puts the columns of the relations, in their order, in place of a * among other items of the select list
+    /// Puts the columns of the relations (of one, for table.*), in their order, in place of a * among other items of the select list
     static void expandStars(AnalyzingContext & context, SelectStatement & stmt) {
         Database & db = context.db;
         // SELECT * of subqueries: their columns under their names
@@ -69,7 +69,11 @@ namespace semanticalAnalysis {
                 projections.push_back(std::move(column));
                 continue;
             }
+            bool found = false;
             for (auto & relation : stmt.relations) {
+                const std::string binding = relation.alias.empty() ? relation.name : relation.alias;
+                if (!column.table.empty() && binding != column.table) continue;
+                found = true;
                 if (relation.name == sqlExpressions::oneRowTable) throw semantic_sql_error("SELECT * with no tables specified is not valid");
                 if (!relation.subquery) {
                     if (!db.hasTable(relation.name)) throw semantic_sql_error("table '" + relation.name + "' does not exist");
@@ -78,10 +82,11 @@ namespace semanticalAnalysis {
                 for (auto & name : relationColumns(context, relation)) {
                     Column expanded;
                     expanded.name = name;
-                    expanded.table = relation.alias.empty() ? relation.name : relation.alias;
+                    expanded.table = binding;
                     projections.push_back(std::move(expanded));
                 }
             }
+            if (!found) throw semantic_sql_error("missing FROM-clause entry for table \"" + column.table + "\"");
         }
         stmt.projections = std::move(projections);
     }
@@ -167,9 +172,13 @@ namespace semanticalAnalysis {
         }
 
         construct_scans(_context, stmt->relations);
-        construct_selects(_context, stmt->selections);
-        construct_predicates(_context, stmt->predicates);
-        construct_joins(_context);
+        if (std::any_of(stmt->relations.begin(), stmt->relations.end(), [](const Relation & r) { return r.nullExtended; })) {
+            constructOuterJoin(stmt);
+        } else {
+            construct_selects(_context, stmt->selections);
+            construct_predicates(_context, stmt->predicates);
+            construct_joins(_context);
+        }
         for (auto & exp : _context.joinedPredicates) {
             _context.joinedTree = std::make_unique<Select>(std::move(_context.joinedTree), std::move(exp));
         }
@@ -238,9 +247,103 @@ namespace semanticalAnalysis {
         _context.joinedTree = std::make_unique<Result>( std::move(_context.joinedTree), projectedIUs );
     }
 
+    void SelectAnalyser::constructOuterJoin(SelectStatement *stmt) {
+        using sqlExpressions::Node;
+        auto & relations = stmt->relations;
+        if (relations.size() != 2) throw semantic_sql_error("an outer join joins two relations (more are not supported)");
+        const size_t e = relations[0].nullExtended ? 0 : 1;
+        auto binding = [](const Relation & r) { return r.alias.empty() ? r.name : r.alias; };
+        const std::string extended = binding(relations[e]), preserved = binding(relations[1 - e]);
+        auto readsOnly = [&](const Expressions::Expression & exp, const std::string & production) {
+            const auto & columns = _context.scanIUs[production];
+            for (iu_p_t iu : Algebra::Logical::collectRequired(exp)) if (std::find(columns.begin(), columns.end(), iu) == columns.end()) return false;
+            return true;
+        };
+
+        // the condition: equalities of a side of the preserved relation and a side of the null-extended one (the hash keys), and
+        // conditions of the null-extended relation alone, which filter it before the join
+        std::vector<const Node *> conjuncts;
+        std::function<void(const Node &)> split = [&](const Node & n) {
+            if (n.kind == Node::Kind::Operator && n.name == "and" && n.children.size() == 2) {
+                split(n.children[0]);
+                split(n.children[1]);
+            } else {
+                conjuncts.push_back(&n);
+            }
+        };
+        split(*relations[e].on);
+        ExpressionAnalyser analyser(columnResolver(_context));
+        std::vector<Expressions::exp_op_t> conditions;
+        for (const Node * c : conjuncts) {
+            auto equality = [&](const Node & n) -> Expressions::exp_op_t {
+                Expressions::exp_op_t exp = analyser.analyseCondition(n);
+                auto * cmp = dynamic_cast<Expressions::Comparison *>(exp.get());
+                if (cmp == nullptr || cmp->_mode != Expressions::ComparisonMode::eq) return nullptr;
+                if (readsOnly(cmp->getLeftChild(), preserved) && readsOnly(cmp->getRightChild(), extended)) return exp;
+                return nullptr;
+            };
+            {
+                std::set<std::string> productions;
+                ExpressionAnalyser own(columnResolver(_context, &productions));
+                Expressions::exp_op_t filter = own.analyseCondition(*c);
+                if (productions.size() == 1 && *productions.begin() == extended) {
+                    _context.dangling_productions[extended] = std::make_unique<Select>(std::move(_context.dangling_productions[extended]), std::move(filter));
+                    continue;
+                }
+            }
+            Expressions::exp_op_t exp = equality(*c);
+            if (!exp && c->kind == Node::Kind::Operator && c->name == "=" && c->children.size() == 2) {
+                Node swapped = *c;
+                std::swap(swapped.children[0], swapped.children[1]);
+                exp = equality(swapped);
+            }
+            if (!exp) throw semantic_sql_error("the condition of an outer join is a conjunction of equalities of its two relations and conditions of the null-extended one");
+            conditions.push_back(std::move(exp));
+        }
+
+        // the columns of the null-extended relation: nullable ones above the join
+        std::vector<std::pair<iu_p_t, iu_p_t>> nullable;
+        for (auto & [name, iu] : _context.ius[extended]) {
+            iu_p_t output = _context.iuFactory.createIU(Sql::toNullableTy(iu->sqlType));
+            nullable.emplace_back(iu, output);
+            iu = output;
+        }
+        auto join = std::make_unique<Join>(std::move(_context.dangling_productions[preserved]), std::move(_context.dangling_productions[extended]),
+                                           std::move(conditions), Join::Method::Hash);
+        join->_nullExtended = std::move(nullable);
+        _context.joinedTree = std::move(join);
+        _context.dangling_productions.clear();
+
+        // WHERE after the join
+        auto resolve = [&](const Column & column) -> iu_p_t {
+            if (!column.table.empty()) return _context.ius[column.table][column.name];
+            iu_p_t found = _context.getUniqueColumnIU(column.name);
+            if (found == nullptr) throw semantic_sql_error("column '" + column.name + "' is not specified");
+            return found;
+        };
+        for (auto & [column, value] : stmt->selections) {
+            iu_p_t iu = resolve(column);
+            _context.joinedPredicates.push_back(std::make_unique<Expressions::Comparison>(Expressions::ComparisonMode::eq,
+                    std::make_unique<Expressions::Identifier>(iu), std::make_unique<Expressions::Constant>(value, Sql::toNotNullableTy(iu->sqlType))));
+        }
+        for (auto & predicate : stmt->predicates) {
+            if (predicate.op == "expr") {
+                _context.joinedPredicates.push_back(analyser.analyseCondition(*predicate.expression));
+                continue;
+            }
+            std::vector<iu_p_t> ius;
+            for (auto & column : predicate.columns) ius.push_back(resolve(column));
+            _context.joinedPredicates.push_back(predicateExpression(predicate, ius));
+        }
+        for (auto & [left, right] : stmt->joinConditions) {
+            _context.joinedPredicates.push_back(std::make_unique<Expressions::Comparison>(Expressions::ComparisonMode::eq,
+                    std::make_unique<Expressions::Identifier>(resolve(left)), std::make_unique<Expressions::Identifier>(resolve(right))));
+        }
+    }
+
     bool containsAggregate(const sqlExpressions::Node & n) {
         using Kind = sqlExpressions::Node::Kind;
-        if (n.kind == Kind::Function && (n.name == "count" || n.name == "sum" || n.name == "avg" || n.name == "min" || n.name == "max")) {
+        if (n.kind == Kind::Function && (n.name == "count" || n.name == "sum" || n.name == "avg" || n.name == "min" || n.name == "max" || n.name == "array_agg")) {
             return true;
         }
         for (auto & child : n.children) if (containsAggregate(child)) return true;
@@ -288,7 +391,7 @@ namespace semanticalAnalysis {
         std::vector<Mapping> arguments;
         auto aggregate = [&](const std::string & name, bool star, const Node * argument) {
             const Function function = name == "count" ? (star ? Function::CountAll : Function::Count) : name == "sum" ? Function::Sum :
-                                      name == "avg" ? Function::Avg : name == "min" ? Function::Min : Function::Max;
+                                      name == "avg" ? Function::Avg : name == "min" ? Function::Min : name == "max" ? Function::Max : Function::ArrayAgg;
             iu_p_t input = nullptr;
             if (!star) {
                 using ID = Sql::SqlType::TypeID;
@@ -328,7 +431,7 @@ namespace semanticalAnalysis {
         };
         // an expression over the groups: aggregates and keys as columns \x01a<k> and \x01g<j>
         std::function<Node(const Node &)> rewrite = [&](const Node & n) -> Node {
-            if (n.kind == Node::Kind::Function && (n.name == "count" || n.name == "sum" || n.name == "avg" || n.name == "min" || n.name == "max")) {
+            if (n.kind == Node::Kind::Function && (n.name == "count" || n.name == "sum" || n.name == "avg" || n.name == "min" || n.name == "max" || n.name == "array_agg")) {
                 const bool star = n.name == "count" && n.value == "*" && n.children.empty();
                 if (!star && n.children.size() != 1) throw semantic_sql_error("the aggregate " + n.name + " takes one argument");
                 return column("\x01" "a" + std::to_string(aggregate(n.name, star, star ? nullptr : &n.children[0])));

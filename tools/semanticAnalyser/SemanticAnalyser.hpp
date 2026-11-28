@@ -81,6 +81,8 @@ namespace semanticalAnalysis {
         }
         /// GROUP BY and aggregates in the plan (an Aggregation)
         void constructAggregation(SelectStatement *stmt);
+        /// A LEFT JOIN of two relations (RIGHT JOIN with them swapped), WHERE above it
+        void constructOuterJoin(SelectStatement *stmt);
         /// Window functions of the expressions over the tree: a Map of their inputs, a Window per partitioning and ordering, and columns of the results in place of the calls
         std::function<iu_p_t(const std::string &, const std::string &)> constructWindows(std::vector<sqlExpressions::Node> & expressions,
                 std::function<iu_p_t(const std::string &, const std::string &)> resolve);

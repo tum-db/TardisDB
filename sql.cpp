@@ -1,11 +1,14 @@
 #include <chrono>
 #include <cstdio>
 #include <optional>
+#include <algorithm>
+#include <cmath>
 #include <csignal>
 #include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -21,6 +24,7 @@
 
 #include "foundations/Database.hpp"
 #include "queryCompiler/queryCompiler.hpp"
+#include "runtime/SqlTuple.hpp"
 #include <readline/readline.h>
 #include <readline/history.h>
 
@@ -87,15 +91,104 @@ static std::vector<std::string> splitStatements(const std::string & text)
     return statements;
 }
 
+/// \set repeat: the runs of each query; \record: the CSV file and the fields of the times of the next statement
+static size_t repeatRuns = 1;
+static std::string recordFile, recordFields;
+
+static void discardTuple(Native::Sql::SqlTuple *) { }
+
+/// \returns Whether the statement is a query (which \set repeat runs several times)
+static bool isQuery(const std::string & statement)
+{
+    std::string head;
+    for (char c : statement) {
+        if (std::isspace(static_cast<unsigned char>(c)) && head.empty()) continue;
+        if (!std::isalpha(static_cast<unsigned char>(c)) && c != '(') break;
+        head += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (c == '(') break;
+    }
+    return head == "select" || head == "with" || head == "values" || head == "(";
+}
+
+/// Appends the times of the runs (in seconds) to the file of \record: the fields, then least, greatest, median, relative median absolute deviation, mean and deviation
+static void appendRecord(const std::vector<QueryCompiler::Timing> & runs)
+{
+    std::vector<double> execution, compilation;
+    for (auto & t : runs) {
+        execution.push_back(t.execution / 1000);
+        compilation.push_back(t.compilation() / 1000);
+    }
+    auto median = [](std::vector<double> x) {
+        std::sort(x.begin(), x.end());
+        const size_t n = x.size();
+        return n % 2 ? x[n / 2] : (x[n / 2 - 1] + x[n / 2]) / 2;
+    };
+    auto statistics = [&](const std::vector<double> & v) {
+        const double m = median(v);
+        std::vector<double> deviations;
+        for (double x : v) deviations.push_back(std::fabs(x - m));
+        double mean = 0, square = 0;
+        for (double x : v) mean += x / v.size();
+        for (double x : v) square += (x - mean) * (x - mean) / v.size();
+        std::ostringstream out;
+        out << *std::min_element(v.begin(), v.end()) << "," << *std::max_element(v.begin(), v.end()) << "," << m << ","
+            << (m != 0 ? median(deviations) / m : 0) << "," << mean << "," << std::sqrt(square);
+        return out.str();
+    };
+    auto list = [](const std::vector<double> & v) {
+        std::ostringstream out;
+        out << "\"[";
+        for (size_t i = 0; i < v.size(); ++i) out << (i ? "," : "") << v[i];
+        return out.str() + "]\"";
+    };
+    const bool exists = std::filesystem::exists(recordFile);
+    std::ofstream file(recordFile, std::ios::app);
+    if (!file) {
+        std::cerr << "Could not open file: " << recordFile << std::endl;
+        return;
+    }
+    if (!exists) {
+        const size_t fields = static_cast<size_t>(std::count(recordFields.begin(), recordFields.end(), ',')) + 1;
+        file << "timestamp";
+        for (size_t f = 1; f <= fields; ++f) file << ",field" << f;
+        file << ",version,compilation_time,execution_time,execution_time_min,execution_time_max,execution_time_median,execution_time_rel_mad,"
+                "execution_time_mean,execution_time_sdev,compilation_time_min,compilation_time_max,compilation_time_median,compilation_time_rel_mad,"
+                "compilation_time_mean,compilation_time_sdev,execution_times,compilation_times,perf_counters,scale,ipc,cpus,ghz,traces,db_state\n";
+    }
+    const auto now = std::chrono::system_clock::now();
+    const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+    const long millis = static_cast<long>(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000);
+    char stamp[64];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&seconds));
+    std::ostringstream line;
+    line.precision(6);
+    line << stamp << "." << std::setfill('0') << std::setw(3) << millis << std::setfill(' ') << "," << recordFields << ",tardisdb,"
+         << *std::min_element(compilation.begin(), compilation.end()) << "," << *std::min_element(execution.begin(), execution.end()) << ","
+         << statistics(execution) << "," << statistics(compilation) << "," << list(execution) << "," << list(compilation)
+         << ",\"{}\",nan,nan,nan,nan,\"[]\",\"{\"\"repeat\"\":\"\"" << runs.size() << "\"\"}\"\n";
+    file << line.str();
+}
+
 static void handleQuery(Database & db, const std::string & text, bool showTiming)
 {
     for (auto & statement : splitStatements(text)) {
         auto start = std::chrono::steady_clock::now();
         std::optional<QueryCompiler::Timing> timing;
+        // the runs of \set repeat print the rows of the last one
+        const size_t runs = isQuery(statement) ? repeatRuns : 1;
+        std::vector<QueryCompiler::Timing> timings;
         try {
-            timing = QueryCompiler::compileAndExecute(statement, db);
+            for (size_t r = 0; r < runs; ++r) {
+                timing = QueryCompiler::compileAndExecute(statement, db, r + 1 < runs ? reinterpret_cast<void *>(&discardTuple) : nullptr);
+                timings.push_back(*timing);
+            }
         } catch (const std::exception & e) {
             std::cerr << "Error: " << e.what() << std::endl;
+        }
+        if (!recordFile.empty()) {
+            if (timings.size() == runs) appendRecord(timings);
+            recordFile.clear();
+            recordFields.clear();
         }
         if (showTiming) {
             auto end = std::chrono::steady_clock::now();
@@ -171,7 +264,9 @@ static void printHelp()
               << "  \\d        List tables\n"
               << "  \\d TABLE  Describe table\n"
               << "  \\b        List branches\n"
-              << "  \\timing   Toggle timing display (compilation and execution)\n";
+              << "  \\timing   Toggle timing display (compilation and execution)\n"
+              << "  \\set repeat N        Run each query N times (and show the rows of the last run)\n"
+              << "  \\record FILE FIELDS  Append the times of the next statement to the CSV file, after the fields\n";
 }
 
 static void listTables(Database & db)
@@ -245,6 +340,21 @@ static bool handleBackslash(Database & db, const std::string & command, bool & s
         describeTable(db, trim(command.substr(2)));
     } else if (command == "\\b") {
         listBranches(db);
+    } else if (command.compare(0, 5, "\\set ") == 0) {
+        std::istringstream in(command.substr(5));
+        std::string name, value;
+        in >> name >> value;
+        if (name == "repeat" && !value.empty() && std::all_of(value.begin(), value.end(), ::isdigit) && std::stoul(value) > 0) {
+            repeatRuns = std::stoul(value);
+        } else {
+            std::cerr << "Usage: \\set repeat N (N > 0)" << std::endl;
+        }
+    } else if (command.compare(0, 8, "\\record ") == 0) {
+        std::istringstream in(command.substr(8));
+        in >> recordFile;
+        std::getline(in, recordFields);
+        recordFields = trim(recordFields);
+        if (recordFile.empty()) std::cerr << "Usage: \\record FILE FIELDS" << std::endl;
     } else if (command == "\\timing") {
         showTiming = !showTiming;
         std::cout << "Timing is " << (showTiming ? "on" : "off") << "." << std::endl;

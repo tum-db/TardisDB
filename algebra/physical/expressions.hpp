@@ -364,6 +364,19 @@ private:
     Native::Sql::Arrays::Arena * _arena; // of the query
 };
 
+/// coalesce(a, b, ...): the arguments one after the other, until one is not NULL
+class Coalesce : public Expression {
+public:
+    Coalesce(Sql::SqlType type, std::vector<exp_op_t> arguments) : Expression(type), _arguments(std::move(arguments)) { }
+
+    ~Coalesce() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+private:
+    std::vector<exp_op_t> _arguments;
+};
+
 /// random(): a call of a generator per thread, seeded once from the system
 class Random : public Expression {
 public:

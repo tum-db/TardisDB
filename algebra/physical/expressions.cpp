@@ -22,6 +22,25 @@ Sql::value_op_t Random::evaluate(const iu_value_mapping_t & values)
     return Sql::Double::fromRawValues({codeGen.CreateCall(&randomDouble, type, std::vector<llvm::Value *>())});
 }
 
+Sql::value_op_t Coalesce::evaluate(const iu_value_mapping_t & values)
+{
+    // a slot of the result, NULL until an argument is not
+    const Sql::SqlType type = getType();
+    llvm::Value * slot = Sql::genEntryAlloca(Sql::toLLVMTy(type));
+    Sql::NullableValue::getNull(type)->store(slot);
+    for (auto & argument : _arguments) {
+        Sql::value_op_t current = Sql::Value::load(slot, type);
+        IfGen missing(static_cast<const Sql::NullableValue &>(*current).isNull());
+        {
+            Sql::value_op_t value = argument->evaluate(values);
+            Sql::value_op_t stored = Sql::isNullable(*value) ? std::move(value) : Sql::NullableValue::create(*value, cg_bool_t(false));
+            stored->store(slot);
+        }
+        missing.EndIf();
+    }
+    return Sql::Value::load(slot, type);
+}
+
 } // end namespace Expressions
 } // end namespace Physical
 } // end namespace Algebra

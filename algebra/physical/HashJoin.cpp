@@ -222,8 +222,12 @@ void HashJoin::produce()
 
     _leftChild->produce();
 
-    // no tuple of the left side was generated (a scan of an empty table): nothing joins
+    // no tuple of the left side was generated (a scan of an empty table): nothing joins, an outer join passes the other side on
     if (listNodeTy == nullptr) {
+        if (_outer) {
+            _emptyBuild = true;
+            _rightChild->produce();
+        }
         genMemoryPoolFreeCall(memoryPool);
         return;
     }
@@ -287,6 +291,16 @@ void HashJoin::probeCandidate(cg_voidptr_t rawNodePtr)
         for (iu_p_t iu : probeSet) {
             values[iu] = rightIncoming->at(iu);
         }
+        std::vector<Sql::value_op_t> extended;
+        if (_outer) {
+            codeGen->CreateStore(codeGen->getInt1(true), _matched);
+            for (auto & [input, output] : static_cast<const Logical::Join &>(_logicalOperator)._nullExtended) {
+                auto it = values.find(input);
+                if (it == values.end()) continue;
+                extended.push_back(Sql::isNullable(*it->second) ? it->second->clone() : Sql::NullableValue::create(*it->second, cg_bool_t(false)));
+                values[output] = extended.back().get();
+            }
+        }
 
         emit(values);
     }
@@ -320,9 +334,31 @@ void HashJoin::consumeLeft(const iu_value_mapping_t & values)
     genAppendEntryToList(memoryPool, listHeaderPtr, listNodeTy, h, tuple);
 }
 
+void HashJoin::emitUnmatched()
+{
+    auto & join = static_cast<const Logical::Join &>(_logicalOperator);
+    iu_value_mapping_t values;
+    for (iu_p_t iu : join.getLeftRequired()) values[iu] = rightIncoming->at(iu);
+    std::vector<Sql::value_op_t> nulls;
+    for (auto & [input, output] : join._nullExtended) {
+        nulls.push_back(Sql::NullableValue::getNull(output->sqlType));
+        values[output] = nulls.back().get();
+    }
+    emit(values);
+}
+
 void HashJoin::consumeRight(const iu_value_mapping_t & values)
 {
     rightIncoming = &values;
+    if (_emptyBuild) {
+        emitUnmatched();
+        rightIncoming = nullptr;
+        return;
+    }
+    if (_outer) {
+        _matched = Sql::genEntryAlloca(_codeGen->getInt1Ty());
+        _codeGen->CreateStore(_codeGen->getInt1(false), _matched);
+    }
 
     cg_hash_t h = genJoinHash<Right>(joinPairs, values);
 
@@ -332,6 +368,14 @@ void HashJoin::consumeRight(const iu_value_mapping_t & values)
     genStaticHashtableIter(joinTable, h, [=](cg_voidptr_t nodePtr) {
         this->probeCandidate(nodePtr);
     });
+
+    if (_outer) {
+        IfGen unmatched(_codeGen->CreateNot(_codeGen->CreateLoad(_codeGen->getInt1Ty(), _matched)));
+        {
+            emitUnmatched();
+        }
+        unmatched.EndIf();
+    }
 
     rightIncoming = nullptr;
 }

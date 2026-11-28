@@ -31,6 +31,8 @@ namespace semanticalAnalysis {
         std::vector<std::string> versionSet;
         std::shared_ptr<SelectStatement> subquery;   // a subquery in FROM, planned as a part of the query
         std::vector<std::string> subqueryColumns;    // the names its alias gives its columns
+        bool nullExtended = false;                   // by an outer join with the other relation, on the condition
+        sqlExpressions::node_p_t on;
     };
     struct Column {
         std::string name;

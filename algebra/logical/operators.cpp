@@ -292,6 +292,13 @@ bool Aggregation::aggregateType(Function function, Sql::SqlType input, Sql::SqlT
         result = Sql::getNumericFullLengthTy(0, false);
         return true;
     }
+    if (function == Function::ArrayAgg) {
+        // an array of the values, or of one dimension more
+        if (id == ID::ArrayID) { result = Sql::toNullableTy(input); return true; }
+        if (!isNumber(id) && id != ID::BoolID && id != ID::DateID && id != ID::TimestampID && id != ID::TextID && id != ID::CharID && id != ID::VarcharID) return false;
+        result = Sql::getArrayTy(Sql::toNotNullableTy(input), true);
+        return true;
+    }
     const bool arithmetic = function == Function::Sum || function == Function::Avg;
     if (id == ID::ArrayID) {
         if (!arithmetic) { result = Sql::toNullableTy(input); return true; }
@@ -395,15 +402,20 @@ void Join::computeProduced()
 
     produced.insert(left_ui_set.begin(), left_ui_set.end());
     produced.insert(right_ui_set.begin(), right_ui_set.end());
+    for (auto & [input, output] : _nullExtended) produced.insert(output);
 }
 
 void Join::computeRequired()
 {
     required.clear();
 
-    // the join operator just merges two tuple streams, therefore it requires every IU of its parent
+    // the join operator just merges two tuple streams, therefore it requires every IU of its parent (of an outer join, the
+    // inputs of the nullable attributes in their place)
     iu_set_t expected = computeExpected(parent, this);
-    required.insert(expected.begin(), expected.end());
+    for (iu_p_t iu : expected) {
+        auto it = std::find_if(_nullExtended.begin(), _nullExtended.end(), [iu](const std::pair<iu_p_t, iu_p_t> & p) { return p.second == iu; });
+        required.insert(it == _nullExtended.end() ? iu : it->first);
+    }
 
     // add the join attributes (they might not be needed by the parent operator)
     for (auto& expr : _joinExprVec) {
@@ -856,6 +868,11 @@ struct ExpressionIUCollector : public Expressions::ExpressionVisitor {
     }
 
     void visit(Expressions::Random & exp) override { /* NOP */ }
+
+    void visit(Expressions::Coalesce & exp) override
+    {
+        for (auto & argument : exp._arguments) argument->accept(*this);
+    }
 };
 
 iu_set_t collectRequired(const Expressions::Expression & exp)

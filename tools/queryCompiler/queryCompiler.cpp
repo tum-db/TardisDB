@@ -473,6 +473,11 @@ namespace QueryCompiler {
         }
         if (dynamic_cast<const LE::NullConstant *>(&e)) return "NULL";
         if (dynamic_cast<const LE::Random *>(&e)) return "random()";
+        if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) {
+            std::string out = "coalesce(";
+            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*c->_arguments[i]);
+            return out + ")";
+        }
         if (auto * f = dynamic_cast<const LE::ArrayFunction *>(&e)) {
             std::string out = arrayFunctionName(f->_function) + "(";
             for (size_t i = 0; i < f->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*f->_arguments[i]);
@@ -541,7 +546,7 @@ namespace QueryCompiler {
             type(aggregation._keys.empty() ? "Aggregate" : "HashAggregate");
             std::vector<std::string> keys, aggregates;
             for (auto & key : aggregation._keys) keys.push_back(iuName(key.input));
-            static const char * functions[] = {"count", "count", "sum", "avg", "min", "max"};
+            static const char * functions[] = {"count", "count", "sum", "avg", "min", "max", "array_agg"};
             for (auto & a : aggregation._aggregates) {
                 aggregates.push_back(std::string(functions[static_cast<int>(a.function)]) + "(" + (a.input ? iuName(a.input) : "*") + ")");
             }
@@ -896,6 +901,17 @@ namespace QueryCompiler {
     }
 
     namespace tablefunctions { static bool mentioned(const std::string & lower); }
+    static StatementResult executeAny(const std::string & query, Database & db, const std::string & branch,
+                                      const std::function<void(Native::Sql::SqlTuple *)> & sink,
+                                      const std::function<void(const StatementResult &)> & described,
+                                      const Transaction * transaction);
+    namespace nested {
+        static bool present(const std::string & sql);
+        static bool isStatement(const std::string & sql);
+        static std::vector<std::string> relationsOf(const std::string & sql);
+        static std::string precompute(const std::string & sql, Database & db, const std::string & branch, const Transaction * transaction,
+                                      TemporaryTables & temporaries, const std::string & recursive, bool & readsRecursive);
+    }
     namespace derived { static bool present(const std::string & sql); }
 
     static void compileAndExecuteStatement(const std::string &query, Database &db, void *callbackFunction) {
@@ -909,6 +925,7 @@ namespace QueryCompiler {
                 (lower.compare(first, 6, "select") == 0 && (lower.find("limit") != std::string::npos || lower.find("offset") != std::string::npos)) ||
                 (lower.compare(first, 6, "insert") == 0 && (lower.find("select") != std::string::npos || lower.find("with") != std::string::npos)) ||
                 (lower.compare(first, 6, "select") == 0 && derived::present(query)) ||
+                (lower.compare(first, 6, "select") == 0 && nested::present(query)) ||
                 lower.compare(first, 1, "(") == 0 || (lower.compare(first, 6, "select") == 0 &&
                 (lower.find("union") != std::string::npos || lower.find("intersect") != std::string::npos || lower.find("order") != std::string::npos ||
                  lower.find("except") != std::string::npos || lower.find(" from ") == std::string::npos)))) {
@@ -1532,6 +1549,83 @@ namespace QueryCompiler {
         return at == 0 ? sql : out + sql.substr(at);
     }
 
+    /// \returns The query with [INNER] JOIN ... ON ... and CROSS JOIN of its FROM clause as a list of FROM, the conditions in WHERE
+    static std::string innerJoins(const std::string & sql) {
+        std::string lower;
+        std::transform(sql.begin(), sql.end(), std::back_inserter(lower), ::tolower);
+        if (lower.find("join") == std::string::npos) return sql;
+        const std::vector<Lexeme> lexemes = with::lex(sql);
+        const size_t n = lexemes.size();
+        // the depth of each lexeme
+        std::vector<size_t> depths(n);
+        for (size_t i = 0, d = 0; i < n; ++i) {
+            if (lexemes[i].kind == Lexeme::Close && d > 0) --d;
+            depths[i] = d;
+            if (lexemes[i].kind == Lexeme::Open) ++d;
+        }
+        auto top = [&](size_t i, std::initializer_list<const char *> words) {
+            if (depths[i] != 0) return false;
+            for (const char * w : words) if (with::isWord(lexemes, i, w)) return true;
+            return false;
+        };
+        size_t from = SIZE_MAX;
+        for (size_t i = 0; i < n && from == SIZE_MAX; ++i) if (top(i, {"from"})) from = i;
+        if (from == SIZE_MAX) return sql;
+        auto clauseEnd = [&](size_t i, bool where) {
+            for (; i < n; ++i) {
+                if (lexemes[i].kind == Lexeme::Semicolon && depths[i] == 0) return i;
+                if (top(i, {"group", "having", "order", "limit", "offset", "union", "intersect", "except", "window"})) return i;
+                if (!where && top(i, {"where"})) return i;
+            }
+            return n;
+        };
+        const size_t end = clauseEnd(from + 1, false);
+        struct Edit { size_t begin, end; std::string text; };
+        std::vector<Edit> edits;
+        std::vector<std::string> conditions;
+        auto joinWord = [&](size_t i) { return top(i, {"join", "inner", "cross", "left", "right", "full", "natural"}); };
+        for (size_t i = from + 1; i < end; ++i) {
+            if (!top(i, {"join"})) continue;
+            if (i > 0 && top(i - 1, {"left", "right", "full", "outer", "natural"})) continue; // outer joins: the parser
+            const size_t first = (i > 0 && top(i - 1, {"inner", "cross"})) ? i - 1 : i;
+            edits.push_back({lexemes[first].begin, lexemes[i].end, ","});
+            // ON condition, up to the next item or join
+            size_t j = i + 1;
+            while (j < end && !(depths[j] == 0 && (lexemes[j].kind == Lexeme::Comma || joinWord(j) || top(j, {"on", "using"})))) ++j;
+            if (j < end && top(j, {"using"})) throw with::syntaxError("JOIN ... USING is not supported");
+            if (j < end && top(j, {"on"})) {
+                size_t k = j + 1;
+                while (k < end && !(depths[k] == 0 && (lexemes[k].kind == Lexeme::Comma || joinWord(k)))) ++k;
+                if (k == j + 1) throw with::syntaxError("Expected a condition after ON");
+                conditions.push_back(sql.substr(lexemes[j + 1].begin, lexemes[k - 1].end - lexemes[j + 1].begin));
+                edits.push_back({lexemes[j].begin, lexemes[k - 1].end, ""});
+                i = k - 1;
+            }
+        }
+        if (edits.empty()) return sql;
+        if (!conditions.empty()) {
+            std::string all;
+            for (auto & c : conditions) all += (all.empty() ? "(" : " AND (") + c + ")";
+            if (end < n && top(end, {"where"})) {
+                const size_t whereEnd = clauseEnd(end + 1, true);
+                edits.push_back({lexemes[end].end, lexemes[end].end, " " + all + " AND ("});
+                const size_t at = whereEnd < n ? lexemes[whereEnd].begin : sql.size();
+                edits.push_back({at, at, ") "});
+            } else {
+                const size_t at = end < n ? lexemes[end].begin : sql.size();
+                edits.push_back({at, at, " WHERE " + all + " "});
+            }
+        }
+        std::stable_sort(edits.begin(), edits.end(), [](const Edit & a, const Edit & b) { return a.begin < b.begin; });
+        std::string out;
+        size_t at = 0;
+        for (auto & e : edits) {
+            out += sql.substr(at, e.begin - at) + e.text;
+            at = e.end;
+        }
+        return out + sql.substr(at);
+    }
+
     /// \returns The query without its clause WINDOW name AS ( ... ), [...]: OVER name and OVER ( name ... ) take the window's definition
     static std::string namedWindows(const std::string & sql) {
         std::string lower;
@@ -1593,7 +1687,7 @@ namespace QueryCompiler {
     /// \returns The query with each subquery of its FROM (outside other parentheses) replaced by a temporary table, listed in \p subqueries
     static std::string rewrite(const std::string & statement, std::vector<Subquery> & subqueries) {
         static std::atomic<uint64_t> counter{0};
-        const std::string sql = derivations(namedWindows(statement));
+        const std::string sql = derivations(namedWindows(innerJoins(statement)));
         if (sql.find('(') == std::string::npos) return sql;
         const std::vector<Lexeme> lexemes = with::lex(sql);
         const size_t n = lexemes.size();
@@ -1732,10 +1826,17 @@ namespace QueryCompiler {
                                     const std::function<void(Native::Sql::SqlTuple *)> & sink,
                                     const std::function<void(const StatementResult &)> & described,
                                     const std::string & recursiveName = std::string(), bool describeOnly = false) {
+        if (nested::isStatement(text)) {
+            // a statement of its own (WITH, set operations, ORDER BY, LIMIT), which sees the temporary tables
+            if (describeOnly) return executeAny(text + ";", db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, transaction);
+            return executeAny(text + ";", db, branch, sink ? sink : [](Native::Sql::SqlTuple *) { }, described, transaction);
+        }
+        bool readsRecursive = false;
+        const std::string prepared = nested::precompute(text, db, branch, transaction, temporaries, std::string(), readsRecursive);
         QueryContext queryContext(db);
         const std::string defaultBranch = (transaction != nullptr) ? transaction->snapshot : branch;
         queryContext.parsingContext.defaultBranch = defaultBranch;
-        parseQuery(text, queryContext);
+        parseQuery(prepared, queryContext);
         auto & parserResult = queryContext.analyzingContext.parserResult;
         if (parserResult.opType != semanticalAnalysis::SQLParserResult::OpType::Select) {
             throw semanticalAnalysis::semantic_sql_error("WITH, UNION and VALUES combine queries");
@@ -1746,17 +1847,21 @@ namespace QueryCompiler {
             throw semanticalAnalysis::semantic_sql_error("recursive reference to query \"" + recursiveName + "\" must not appear more than once");
         }
         if (transaction != nullptr) confine(parserResult, *transaction, db);
-        return runSelect(queryContext, text, db, branch, transaction, temporaries, sink, described, describeOnly);
+        return runSelect(queryContext, prepared, db, branch, transaction, temporaries, sink, described, describeOnly);
     }
 
     /// The plan of a query of a WITH statement (relations as runQuery prepares them), or nullptr if it needs the general
     /// aggregation, reads versions of a temporary table or the relation \p once more than once
     static std::unique_ptr<QueryContext> planQuery(const std::string & text, Database & db, const std::string & branch, const Transaction * transaction,
                                                    TemporaryTables & temporaries, const std::string & once = std::string()) {
+        if (nested::isStatement(text)) return nullptr;
+        bool readsRecursive = false;
+        const std::string prepared = nested::precompute(text, db, branch, transaction, temporaries, once, readsRecursive);
+        if (readsRecursive) return nullptr;
         auto context = std::make_unique<QueryContext>(db);
         const std::string defaultBranch = (transaction != nullptr) ? transaction->snapshot : branch;
         context->parsingContext.defaultBranch = defaultBranch;
-        parseQuery(text, *context);
+        parseQuery(prepared, *context);
         auto & parserResult = context->analyzingContext.parserResult;
         if (parserResult.opType != semanticalAnalysis::SQLParserResult::OpType::Select) return nullptr;
         const size_t references = prepareRelations(*parserResult.selectStmt, db, defaultBranch, once);
@@ -1889,6 +1994,18 @@ namespace QueryCompiler {
         relations.selectStmt = new semanticalAnalysis::SelectStatement();
         // the relations of a query, also of its subqueries in FROM
         std::function<void(const std::string &, SetQuery &)> collectQuery = [&](const std::string & text, SetQuery & term) {
+            if (nested::isStatement(text) || nested::present(text)) {
+                // a statement of its own, or a query with subqueries computed before it: the tables after FROM and JOIN
+                for (auto & name : nested::relationsOf(text)) {
+                    term.relations.insert(name);
+                    if (!db.hasTable(name)) continue;
+                    semanticalAnalysis::Relation relation;
+                    relation.name = name;
+                    relation.version = defaultBranch;
+                    relations.selectStmt->relations.push_back(relation);
+                }
+                return;
+            }
             std::vector<derived::Subquery> subqueries;
             const std::string rewritten = derived::rewrite(text, subqueries);
             QueryContext context(db);
@@ -2360,6 +2477,233 @@ namespace QueryCompiler {
                                       const std::function<void(const StatementResult &)> & described,
                                       const Transaction * transaction);
 
+    /// Subqueries that a query computes before it is planned: uncorrelated scalar subqueries as constants, and subqueries in
+    /// FROM that a plan cannot hold (WITH, VALUES, set operations, ORDER BY, LIMIT, OFFSET) as temporary tables
+    namespace nested {
+
+    using with::Lexeme;
+
+    /// \returns Whether the query is more than a SELECT of one plan: WITH, VALUES, parentheses, or outside them a set operation, ORDER BY, LIMIT or OFFSET
+    static bool isStatement(const std::string & sql) {
+        auto lexemes = with::lex(sql);
+        while (!lexemes.empty() && lexemes.back().kind == Lexeme::Semicolon) lexemes.pop_back();
+        if (lexemes.empty()) return false;
+        if (with::isWord(lexemes, 0, "with") || with::isWord(lexemes, 0, "values") || lexemes[0].kind == Lexeme::Open) return true;
+        size_t depth = 0;
+        for (size_t i = 0; i < lexemes.size(); ++i) {
+            if (lexemes[i].kind == Lexeme::Open) { ++depth; continue; }
+            if (lexemes[i].kind == Lexeme::Close) { if (depth > 0) --depth; continue; }
+            if (depth > 0) continue;
+            if (with::isSetOperator(lexemes[i]) || (with::isWord(lexemes, i, "order") && with::isWord(lexemes, i + 1, "by")) ||
+                with::isWord(lexemes, i, "limit") || with::isWord(lexemes, i, "offset")) return true;
+        }
+        return false;
+    }
+
+    struct Subquery {
+        size_t open, close;           // the parentheses, around those of the query in ((SELECT ...))
+        bool from;                    // an item of FROM, else a value
+        size_t innerOpen, innerClose; // the parentheses of the query
+    };
+
+    /// \returns The outermost subqueries in parentheses, in FROM or as values (not those of IN, EXISTS, ANY, ALL or TABLE)
+    static std::vector<Subquery> find(const std::vector<Lexeme> & lexemes) {
+        std::vector<bool> from{false};   // per depth: in a FROM clause
+        std::vector<bool> wrapper{false}; // per depth: parentheses around an item of FROM, as ((SELECT ...))
+        std::vector<Subquery> out;
+        const size_t n = lexemes.size();
+        auto clauseWord = [&](size_t i) {
+            for (const char * w : {"where", "group", "having", "order", "limit", "offset", "union", "intersect", "except", "window", "on", "select"}) {
+                if (with::isWord(lexemes, i, w)) return true;
+            }
+            return false;
+        };
+        for (size_t i = 0; i < n; ++i) {
+            const Lexeme & l = lexemes[i];
+            if (l.kind == Lexeme::Open) {
+                const bool query = with::isWord(lexemes, i + 1, "select") || with::isWord(lexemes, i + 1, "with") || with::isWord(lexemes, i + 1, "values");
+                bool excluded = false, item = false;
+                if (i > 0) {
+                    for (const char * w : {"in", "exists", "any", "all", "some", "as", "table", "union", "intersect", "except"}) excluded |= with::isWord(lexemes, i - 1, w);
+                    item = with::isWord(lexemes, i - 1, "from") || with::isWord(lexemes, i - 1, "join") || with::isWord(lexemes, i - 1, "lateral") ||
+                           (lexemes[i - 1].kind == Lexeme::Comma && from.back()) || (lexemes[i - 1].kind == Lexeme::Open && wrapper.back());
+                }
+                if (query && !excluded) {
+                    const size_t close = with::matching(lexemes, i, n);
+                    const bool wrapped = item && i > 0 && lexemes[i - 1].kind == Lexeme::Open && wrapper.back();
+                    if (wrapped && with::matching(lexemes, i - 1, n) == close + 1) {
+                        // the parentheses around it go with it
+                        out.push_back({i - 1, close + 1, true, i, close});
+                        i = close + 1;
+                        from.pop_back();
+                        wrapper.pop_back();
+                        continue;
+                    }
+                    out.push_back({i, close, item, i, close});
+                    i = close;
+                    continue;
+                }
+                from.push_back(false);
+                wrapper.push_back(item);
+                continue;
+            }
+            if (l.kind == Lexeme::Close) {
+                if (from.size() > 1) from.pop_back();
+                if (wrapper.size() > 1) wrapper.pop_back();
+                continue;
+            }
+            if (with::isWord(lexemes, i, "from")) from.back() = true;
+            else if (clauseWord(i)) from.back() = false;
+        }
+        return out;
+    }
+
+    /// \returns Whether the query has subqueries to compute before it
+    static bool present(const std::string & sql) {
+        std::string lower;
+        std::transform(sql.begin(), sql.end(), std::back_inserter(lower), ::tolower);
+        const size_t first = lower.find("select");
+        if (first == std::string::npos || (lower.find("select", first + 6) == std::string::npos && lower.find("values") == std::string::npos)) return false;
+        const auto lexemes = with::lex(sql);
+        for (auto & s : find(lexemes)) {
+            if (!s.from || s.open != s.innerOpen) return true;
+            const std::string inner = sql.substr(lexemes[s.open + 1].begin, lexemes[s.close - 1].end - lexemes[s.open + 1].begin);
+            if (isStatement(inner) || present(inner)) return true;
+        }
+        return false;
+    }
+
+    /// \returns The names after FROM, JOIN and the commas of FROM, at any depth (the tables a statement may read)
+    static std::vector<std::string> relationsOf(const std::string & sql) {
+        const auto lexemes = with::lex(sql);
+        std::vector<std::string> names;
+        std::vector<bool> from{false};
+        for (size_t i = 0; i < lexemes.size(); ++i) {
+            const Lexeme & l = lexemes[i];
+            if (l.kind == Lexeme::Open) { from.push_back(false); continue; }
+            if (l.kind == Lexeme::Close) { if (from.size() > 1) from.pop_back(); continue; }
+            const bool after = i > 0 && (with::isWord(lexemes, i - 1, "from") || with::isWord(lexemes, i - 1, "join") ||
+                                         (lexemes[i - 1].kind == Lexeme::Comma && from.back()));
+            if (after && (l.kind == Lexeme::Word || l.kind == Lexeme::Quoted) && !(i + 1 < lexemes.size() && lexemes[i + 1].kind == Lexeme::Open)) {
+                names.push_back(l.word);
+            }
+            if (with::isWord(lexemes, i, "from")) from.back() = true;
+            else if (with::isWord(lexemes, i, "where") || with::isWord(lexemes, i, "group") || with::isWord(lexemes, i, "having") ||
+                     with::isWord(lexemes, i, "order") || with::isWord(lexemes, i, "limit") || with::isWord(lexemes, i, "on") || with::isWord(lexemes, i, "select")) {
+                from.back() = false;
+            }
+        }
+        return names;
+    }
+
+    /// \returns The type as SQL writes it
+    static std::string typeName(Sql::SqlType type) {
+        using ID = Sql::SqlType::TypeID;
+        switch (type.typeID) {
+            case ID::BoolID: return "boolean";
+            case ID::IntegerID: return "integer";
+            case ID::LongIntegerID: return "bigint";
+            case ID::NumericID: return "numeric(" + std::to_string(type.numericLayout.length) + "," + std::to_string(type.numericLayout.precision) + ")";
+            case ID::DoubleID: return "double precision";
+            case ID::VarcharID: return "varchar(" + std::to_string(type.length) + ")";
+            case ID::CharID: return "char(" + std::to_string(type.length) + ")";
+            case ID::DateID: return "date";
+            case ID::TimestampID: return "timestamp";
+            case ID::ArrayID: return typeName(Sql::getElementTy(type)) + "[]";
+            default: return "text";
+        }
+    }
+
+    /// The rows of a statement, as values that own their strings
+    struct Rows {
+        StatementResult result;
+        std::vector<std::vector<Native::Sql::value_op_t>> rows;
+        std::deque<std::string> strings;
+    };
+
+    static Rows run(const std::string & sql, Database & db, const std::string & branch, const Transaction * transaction) {
+        Rows out;
+        out.result = executeAny(sql + ";", db, branch, [&](Native::Sql::SqlTuple * tuple) {
+            std::vector<Native::Sql::value_op_t> row;
+            for (auto & value : tuple->values) row.push_back(order::copy(*value, out.strings));
+            out.rows.push_back(std::move(row));
+        }, nullptr, transaction);
+        if (!out.result.returnsRows) throw semanticalAnalysis::semantic_sql_error("a subquery is a query");
+        return out;
+    }
+
+    /// \returns The value of a scalar subquery as a constant of its type (NULL without rows)
+    static std::string constant(const std::string & sql, Database & db, const std::string & branch, const Transaction * transaction) {
+        Rows rows = run(sql, db, branch, transaction);
+        if (rows.result.columnTypes.size() != 1) throw semanticalAnalysis::semantic_sql_error("subquery must return only one column");
+        if (rows.rows.size() > 1) throw semanticalAnalysis::semantic_sql_error("more than one row returned by a subquery used as an expression");
+        const std::string type = typeName(Sql::toNotNullableTy(rows.result.columnTypes[0]));
+        if (rows.rows.empty()) return "CAST(NULL AS " + type + ")";
+        const Native::Sql::Value & value = *rows.rows[0][0];
+        if (Native::Sql::isNullable(value) && static_cast<const Native::Sql::NullableValue &>(value).isNull()) return "CAST(NULL AS " + type + ")";
+        std::string quoted = "'";
+        for (char c : Native::Sql::toString(Native::Sql::getAssociatedValue(value))) quoted += c == '\'' ? std::string("''") : std::string(1, c);
+        return "CAST(" + quoted + "' AS " + type + ")";
+    }
+
+    /// \returns The name of a temporary table of the rows of a subquery in FROM
+    static std::string materialize(const std::string & sql, Database & db, const std::string & branch, const Transaction * transaction,
+                                   TemporaryTables & temporaries) {
+        static std::atomic<uint64_t> counter{0};
+        Rows rows = run(sql, db, branch, transaction);
+        std::vector<Sql::SqlType> types;
+        std::vector<std::pair<std::string, Sql::SqlType>> columns;
+        for (size_t c = 0; c < rows.result.columnTypes.size(); ++c) {
+            types.push_back(with::columnType(rows.result.columnTypes[c]));
+            columns.emplace_back(rows.result.columnNames[c], types.back());
+        }
+        Table * table;
+        {
+            ModuleGen moduleGen("TemporaryTable"); // the sizes of the columns take the data layout
+            table = &temporaries.create(columns);
+        }
+        const std::string name = "tardisdb_subquery_" + std::to_string(++counter);
+        temporaries.bind(name, table);
+        QueryContext insertContext(db);
+        insertContext.executionContext.branchId = master_branch_id;
+        for (auto & row : rows.rows) {
+            Native::Sql::SqlTuple tuple(std::move(row));
+            std::string key;
+            Native::Sql::SqlTuple stored(with::convertRow(tuple, types, key, false));
+            insert_tuple(stored, *table, insertContext);
+        }
+        return name;
+    }
+
+    static std::string precompute(const std::string & sql, Database & db, const std::string & branch, const Transaction * transaction,
+                                  TemporaryTables & temporaries, const std::string & recursive, bool & readsRecursive) {
+        if (!present(sql)) return sql;
+        const auto lexemes = with::lex(sql);
+        std::string out;
+        size_t at = 0;
+        for (auto & s : find(lexemes)) {
+            const std::string inner = sql.substr(lexemes[s.innerOpen + 1].begin, lexemes[s.innerClose - 1].end - lexemes[s.innerOpen + 1].begin);
+            std::string replacement;
+            const auto words = with::lex(inner);
+            const bool reads = !recursive.empty() && std::any_of(words.begin(), words.end(), [&](const Lexeme & w) { return w.word == recursive; });
+            if (s.from && !isStatement(inner)) {
+                // a part of the plan, whose own subqueries come first
+                replacement = "(" + precompute(inner, db, branch, transaction, temporaries, recursive, readsRecursive) + ")";
+            } else if (reads) {
+                // of the working table of a recursive query: in each step
+                readsRecursive = true;
+                replacement = "(" + inner + ")";
+            } else {
+                replacement = s.from ? materialize(inner, db, branch, transaction, temporaries) : constant(inner, db, branch, transaction);
+            }
+            out += sql.substr(at, lexemes[s.open].begin - at) + replacement;
+            at = lexemes[s.close].end;
+        }
+        return out + sql.substr(at);
+    }
+
+    } // end namespace nested
+
     /// Calls of table functions (TableFunctions.hpp) in FROM and in the select list of a query without FROM
     namespace tablefunctions {
 
@@ -2699,6 +3043,14 @@ namespace QueryCompiler {
                                       const std::function<void(const StatementResult &)> & described,
                                       const Transaction * transaction) {
         {
+            // ( query ): the query
+            auto lexemes = with::lex(query);
+            while (!lexemes.empty() && lexemes.back().kind == with::Lexeme::Semicolon) lexemes.pop_back();
+            if (lexemes.size() > 2 && lexemes[0].kind == with::Lexeme::Open && with::matching(lexemes, 0, lexemes.size()) == lexemes.size() - 1) {
+                return executeAny(query.substr(lexemes[1].begin, lexemes[lexemes.size() - 2].end - lexemes[1].begin) + ";", db, branch, sink, described, transaction);
+            }
+        }
+        {
             // table functions: their rows first, in temporary tables that the rewritten statement reads
             std::vector<tablefunctions::Call> calls;
             std::string rewritten;
@@ -2741,7 +3093,7 @@ namespace QueryCompiler {
             if (!ordered) isSet = with::parseSetStatement(query, setStatement);
         }
         if (ordered) return executeOrdered(order, db, branch, sink, described, transaction);
-        if (!isSet && derived::present(query)) {
+        if (!isSet && (derived::present(query) || nested::present(query))) {
             // subqueries in FROM: the query runs as the query of a WITH statement, which latches all relations
             setStatement = with::WithStatement();
             setStatement.query = with::makeTerm(withoutEnd(query));
@@ -2823,7 +3175,7 @@ namespace QueryCompiler {
             order::OrderBy order;
             limit::Limit limit;
             with::WithStatement set;
-            if (!order::parse(query, order) && !limit::parse(query, limit) && !with::parseSetStatement(query, set)) {
+            if (!order::parse(query, order) && !limit::parse(query, limit) && !with::parseSetStatement(query, set) && !nested::present(query)) {
                 context = std::make_unique<QueryContext>(db);
                 context->parsingContext.defaultBranch = defaultBranch;
                 parseQuery(query, *context);

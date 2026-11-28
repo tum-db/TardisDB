@@ -424,6 +424,22 @@ public:
     }
 };
 
+/// coalesce(a, b, ...): the first argument that is not NULL (the arguments in the type of the result)
+class Coalesce : public Expression {
+public:
+    Sql::SqlType _type;
+    std::vector<exp_op_t> _arguments;
+
+    Coalesce(Sql::SqlType type, std::vector<exp_op_t> arguments) : _type(type), _arguments(std::move(arguments)) { }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _type;
+    }
+};
+
 /// random(): a double precision in [0, 1), another at each evaluation
 class Random : public Expression {
 public:
@@ -457,6 +473,7 @@ public:
     virtual void visit(NullConstant & exp) = 0;
     virtual void visit(ArrayFunction & exp) = 0;
     virtual void visit(Random & exp) = 0;
+    virtual void visit(Coalesce & exp) = 0;
 };
 
 } // end namespace Expressions

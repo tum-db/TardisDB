@@ -25,6 +25,9 @@ public:
             std::unique_ptr<Operator> left, std::unique_ptr<Operator> right,
             join_pair_vec_t pairs, QueryContext &queryContext, bool swapped = false);
 
+    /// LEFT OUTER JOIN (Logical::Join::_nullExtended): the build side is the logical right side, a probe tuple without a match passes NULLs on
+    void setOuter() { _outer = true; }
+
     virtual ~HashJoin();
 
     virtual void produce() override ;
@@ -32,11 +35,17 @@ public:
 private:
     void probeCandidate(cg_voidptr_t nodePtr);
 
+    /// Passes the probe tuple on with NULL for the attributes of the build side
+    void emitUnmatched();
+
     void consumeLeft(const iu_value_mapping_t & values) override;
     void consumeRight(const iu_value_mapping_t & values) override;
 
     join_pair_vec_t joinPairs;
     bool _swapped;
+    bool _outer = false;
+    bool _emptyBuild = false;      // no tuple of the build side was generated
+    llvm::Value * _matched = nullptr; // of the current probe tuple
 
     cg_voidptr_t memoryPool;
     cg_voidptr_t joinTable;
