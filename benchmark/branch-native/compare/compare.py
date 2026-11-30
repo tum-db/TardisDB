@@ -11,6 +11,8 @@ group (unset groups are 0).
           one query (TardisDB: VERSION ALL DESCENDANTS OF main; Dolt: UNION ALL of AS OF reads) and
           with one query per branch
   loops   replay a trace of branchBench --mode=agentic (its SQL, including the column beam adds), per phase
+  indexjoin  join a table p of --probes random keys with t on a, as chain forks and updates: TardisDB with an
+          index on a in the branch it reads (built in each new leaf), Dolt through its primary key
 
 Dolt forks from commits: every write is committed (CALL DOLT_COMMIT) before the next statement, so
 that later forks see it; the commits are timed as a phase of their own.
@@ -138,6 +140,18 @@ class TardisDB(Backend):
     def merge(self, source, target):
         self.timed("merge", self.sql, f"MERGE BRANCH {source} INTO {self._b(target)}")
 
+    def create_index(self, branch):
+        self.timed("index", self.sql, f"CREATE INDEX t_a_{self._b(branch)} ON t (a) VERSION {self._b(branch)}")
+
+    def join_sum(self, branch, index=True):
+        self.sql(f"SET enable_indexjoin = {'on' if index else 'off'}")
+        b = self._b(branch)
+        return int(self.sql(f"SELECT sum(t.b) FROM p VERSION {b}, t VERSION {b} WHERE p.k = t.a")[0][0] or 0)
+
+    def join_plan(self, branch):
+        b = self._b(branch)
+        return " ".join(str(r[0]) for r in self.sql(f"EXPLAIN SELECT sum(t.b) FROM p VERSION {b}, t VERSION {b} WHERE p.k = t.a"))
+
 
 class Dolt(Backend):
     name = "dolt"
@@ -214,6 +228,16 @@ class Dolt(Backend):
             self.sql(f"CALL DOLT_MERGE('{source}')")
         self.timed("merge", run)
 
+    def create_index(self, branch):
+        pass  # the primary key on a, which every branch shares with its parent
+
+    def join_sum(self, branch, index=True):
+        hint = "" if index else "/*+ HASH_JOIN(p, t) */ "
+        return int(self.sql(f"SELECT {hint}sum(t.b) FROM p AS OF '{branch}' AS p, t AS OF '{branch}' AS t WHERE p.k = t.a")[0][0] or 0)
+
+    def join_plan(self, branch):
+        return " ".join(str(r[0]) for r in self.sql(f"EXPLAIN SELECT sum(t.b) FROM p AS OF '{branch}' AS p, t AS OF '{branch}' AS t WHERE p.k = t.a"))
+
 
 def median_ms(fn, runs):
     times = []
@@ -277,6 +301,54 @@ def fanout(backend, args):
         print(f"{backend.name},{k},{args.n},{one:.3f},{per_branch:.3f},{p.get('fork', 0):.1f},{p.get('update', 0):.1f},{p.get('commit', 0):.1f}", flush=True)
 
 
+def indexjoin(backend, args):
+    """The chain of chain(); at each depth, the leaf gets its index, then the join runs in the leaf and in main"""
+    rng = random.Random(args.seed)
+    model = Model(args.groups, args.n // args.groups)
+    group = [i % args.groups for i in range(args.n)]
+    random.Random(args.seed).shuffle(group)  # as load()
+    probes = random.Random(args.seed + 1).sample(range(args.n), args.probes)
+    backend.sql("CREATE TABLE p ( k INTEGER NOT NULL, PRIMARY KEY (k) )")
+    for start in range(0, len(probes), 10000):
+        backend.sql("INSERT INTO p (k) VALUES " + ", ".join(f"({k})" for k in probes[start:start + 10000]))
+    backend.after_load()
+    backend.create_index("main")
+
+    def expected(branch):
+        values = model.branches[branch]
+        return sum(values.get(group[k], 0) for k in probes)
+
+    depths = sorted(set(int(d) for d in args.depths.split(",")))
+    print("system,depth,n,probes,index_ms,leaf_join_ms,leaf_hash_ms,main_join_ms,main_hash_ms,update_ms,commit_ms")
+    leaf, depth = "main", 0
+    for target in depths:
+        while depth < target:
+            depth += 1
+            name = f"b{depth}"
+            backend.fork(name, leaf)
+            model.fork(name, leaf)
+            for branch in (name, "main"):
+                g, value = rng.randrange(args.groups), rng.randrange(1, 1000)
+                backend.update(branch, g, value)
+                model.update(branch, g, value)
+            leaf = name
+        backend.phases["index"] = 0.0
+        if leaf != "main":
+            backend.create_index(leaf)
+        if depth == depths[0]:
+            print(backend.join_plan(leaf), file=sys.stderr)
+        for branch in (leaf, "main"):
+            for index in (True, False):
+                check(f"join in {branch}", backend.join_sum(branch, index), expected(branch))
+        leaf_ms = median_ms(lambda: backend.join_sum(leaf), args.runs)
+        leaf_hash_ms = median_ms(lambda: backend.join_sum(leaf, False), args.runs)
+        main_ms = median_ms(lambda: backend.join_sum("main"), args.runs)
+        main_hash_ms = median_ms(lambda: backend.join_sum("main", False), args.runs)
+        p = backend.phases
+        print(f"{backend.name},{depth},{args.n},{args.probes},{p.get('index', 0):.1f},{leaf_ms:.3f},{leaf_hash_ms:.3f},{main_ms:.3f},{main_hash_ms:.3f},"
+              f"{p.get('update', 0):.1f},{p.get('commit', 0):.1f}", flush=True)
+
+
 _CREATE = re.compile(r"CREATE BRANCH (\w+) FROM (\w+);")
 _ALTER = re.compile(r"ALTER TABLE t VERSION (\w+) ADD COLUMN score INTEGER(?: NOT NULL)? DEFAULT 0;")
 _UPDATE = re.compile(r"UPDATE t VERSION (\w+) SET b = (\d+)(?:, score = (\d+))? WHERE g = (\d+);")
@@ -329,7 +401,7 @@ def loops(backend, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--system", choices=["tardisdb", "dolt"], required=True)
-    parser.add_argument("--mode", choices=["chain", "fanout", "loops"], required=True)
+    parser.add_argument("--mode", choices=["chain", "fanout", "loops", "indexjoin"], required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int)
     parser.add_argument("--db", default="compare")
@@ -338,6 +410,7 @@ def main():
     parser.add_argument("--mutations", type=int, default=1000, help="loops: tuples per group, as in the trace")
     parser.add_argument("--depths", default="0,1,2,4,8,16,32,64")
     parser.add_argument("--ks", default="1,4,16,64")
+    parser.add_argument("--probes", type=int, default=10000, help="indexjoin: keys of p")
     parser.add_argument("--trace")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
@@ -349,7 +422,7 @@ def main():
     start = time.perf_counter()
     backend.load(args.n, groups, args.seed)
     print(f"loaded {args.n} tuples in {time.perf_counter() - start:.1f} s", file=sys.stderr)
-    {"chain": chain, "fanout": fanout, "loops": loops}[args.mode](backend, args)
+    {"chain": chain, "fanout": fanout, "loops": loops, "indexjoin": indexjoin}[args.mode](backend, args)
 
 
 if __name__ == "__main__":

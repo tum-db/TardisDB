@@ -1071,6 +1071,12 @@ model on both systems. 44 minutes in all.
   dominate Dolt (each `UPDATE ... WHERE g = k` scans the table, as in TardisDB, which has no index on g
   either); TardisDB's largest cost in bisect is dropping the snapshots, which costs Dolt almost nothing.
 * Not compared: storage (Dolt on disk, TardisDB in memory) and durability (TardisDB logs nothing).
+* Index joins (`MODES=indexjoin`, `results/paper/compare_indexjoin_tardisdb.csv`, TardisDB only so far:
+  pgserver natively, Release, LLVM 18, `INTERVAL_VISIBILITY=ON`): the chain, and at each depth a join of p
+  (10,000 random keys) with t on a in the leaf, which first builds its index on a, and in main. The index
+  join takes 6.9 to 9.2 ms in the leaf at any depth up to 128, a hash join 24 to 84 ms; in main 4.3 to 6.9
+  against 16 to 28 ms. Building the index in a branch takes 0.8 to 1.1 s (`build_index` loads whole
+  tuples). Dolt joins through its primary key on a, which every branch shares; not yet measured.
 
 # Merge policies (`MERGE BRANCH s INTO t ON CONFLICT KEEP TARGET | KEEP SOURCE`)
 
