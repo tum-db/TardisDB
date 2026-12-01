@@ -1072,11 +1072,15 @@ model on both systems. 44 minutes in all.
   either); TardisDB's largest cost in bisect is dropping the snapshots, which costs Dolt almost nothing.
 * Not compared: storage (Dolt on disk, TardisDB in memory) and durability (TardisDB logs nothing).
 * Index joins (`MODES=indexjoin`, `results/paper/compare_indexjoin_tardisdb.csv`, TardisDB only so far:
-  pgserver natively, Release, LLVM 18, `INTERVAL_VISIBILITY=ON`): the chain, and at each depth a join of p
-  (10,000 random keys) with t on a in the leaf, which first builds its index on a, and in main. The index
-  join takes 6.9 to 9.2 ms in the leaf at any depth up to 128, a hash join 24 to 84 ms; in main 4.3 to 6.9
-  against 16 to 28 ms. Building the index in a branch takes 0.8 to 1.1 s (`build_index` loads whole
-  tuples). Dolt joins through its primary key on a, which every branch shares; not yet measured.
+  pgserver natively, Release, LLVM 18, `INTERVAL_VISIBILITY=ON`, `--runs 11`): the chain, and at each
+  depth a join of p (10,000 random keys) with t on a in the leaf and in main. The leaf joins with the
+  index it inherits, a sibling of the leaf (which sees the same versions) with one it builds; the joins
+  alternate, each the mean of two medians. Inherited: 4.8 to 8.5 ms in the leaf at any depth up to 128
+  (the chain's updates leave a unchanged, so the leaf's own tree stays empty and lookups probe it and
+  main's); own: 4.9 to 8.1 ms, built in 0.67 to 1.26 s (`build_index` loads whole tuples). The inherited
+  index costs 5 to 16 % per join (a second tree, the merge of the postings, a second latch); at depth 0
+  the leaf is main. A hash join takes 16 to 94 ms in the leaf (growing with the depth), the index join in
+  main 4.3 to 5.9 ms. Dolt joins through its primary key on a, which every branch shares; not yet measured.
 
 # Merge policies (`MERGE BRANCH s INTO t ON CONFLICT KEEP TARGET | KEEP SOURCE`)
 

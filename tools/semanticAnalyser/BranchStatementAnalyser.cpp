@@ -28,7 +28,8 @@ namespace semanticalAnalysis {
         const std::string &column = stmt->columns.front().name;
         ci_p_t ci = table->findColumn(column, branch);
         if (ci == nullptr) throw semantic_sql_error("column '" + column + "' does not exist");
-        if (table->getIndex(ci->index, branch) != nullptr)
+        const BranchIndex *existing = table->getIndex(ci->index, branch);
+        if (existing != nullptr && !existing->inherited())
             throw semantic_sql_error("branch '" + stmt->relation.version + "' already has an index on " + stmt->relation.name + " (" + column + ")");
         for (auto &index : table->_indexes) {
             if (!stmt->indexName.empty() && index->name == stmt->indexName)
@@ -46,8 +47,13 @@ namespace semanticalAnalysis {
 
         std::string name = stmt->indexName;
         if (name.empty()) name = stmt->relation.name + "_" + column + "_" + db._branches.at(branch)->name;
-        table->_indexes.push_back(std::make_unique<BranchIndex>(name, position, branch));
-        build_index(*table, *table->_indexes.back());
+        // one of the branch's own replaces an inherited index, so that lookups probe one tree again
+        auto &indexes = table->_indexes;
+        indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](auto &index) {
+            return index->column == position && index->branch == branch;
+        }), indexes.end());
+        indexes.push_back(std::make_shared<BranchIndex>(name, position, branch));
+        build_index(*table, *indexes.back());
 
         const size_t size = table->_indexes.back()->size();
         std::cout << "Created index " << name << " in branch " << db._branches.at(branch)->name << " ("

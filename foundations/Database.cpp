@@ -387,7 +387,21 @@ BranchIndex::BranchIndex(std::string name, size_t column, branch_id_t branch) :
         name(std::move(name)), column(column), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey))
 { }
 
+BranchIndex::BranchIndex(std::shared_ptr<const BranchIndex> parent, branch_id_t branch) :
+        name(parent->name), column(parent->column), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey)),
+        _sources(parent->_sources), _inherited(true)
+{
+    // the sources hold every version the fork sees; one without entries would add only later ones, which it does not see
+    if (parent->size() > 0) _sources.push_back(std::move(parent));
+}
+
 BranchIndex::~BranchIndex() = default;
+
+size_t BranchIndex::size() const
+{
+    std::shared_lock<std::shared_mutex> lock(_latch);
+    return _size;
+}
 
 void BranchIndex::loadKey(uint64_t posting, Key & key)
 {
@@ -480,6 +494,7 @@ std::string BranchIndex::key(const Native::Sql::Value & value)
 void BranchIndex::add(const std::string & key, tid_t tid)
 {
     if (key.empty()) return; // NULL
+    std::unique_lock<std::shared_mutex> lock(_latch);
     Key k;
     k.set(key.data(), key.size());
     Posting * posting = reinterpret_cast<Posting *>(_tree->lookup(k));
@@ -500,13 +515,32 @@ void BranchIndex::add(const std::string & key, tid_t tid)
     _size += 1;
 }
 
-const std::vector<tid_t> * BranchIndex::lookup(const std::string & key) const
+const std::vector<tid_t> * BranchIndex::find(const std::string & key) const
 {
-    if (key.empty()) return nullptr;
     Key k;
     k.set(key.data(), key.size());
     const Posting * posting = reinterpret_cast<const Posting *>(_tree->lookup(k));
     return (posting != nullptr) ? &posting->tids : nullptr;
+}
+
+void BranchIndex::lookup(const std::string & key, std::vector<tid_t> & tids) const
+{
+    tids.clear();
+    if (key.empty()) return;
+    {
+        std::shared_lock<std::shared_mutex> lock(_latch);
+        if (const auto * own = find(key)) tids = *own;
+    }
+    for (const auto & source : _sources) {
+        std::shared_lock<std::shared_mutex> lock(source->_latch);
+        const auto * more = source->find(key);
+        if (more == nullptr || more->empty()) continue;
+        const size_t middle = tids.size();
+        tids.insert(tids.end(), more->begin(), more->end());
+        std::inplace_merge(tids.begin(), tids.begin() + middle, tids.end());
+    }
+    // a tuple in several trees: under the same key in a source and in the own tree, after updates of other columns
+    if (!_sources.empty()) tids.erase(std::unique(tids.begin(), tids.end()), tids.end());
 }
 
 //-----------------------------------------------------------------------------
@@ -760,6 +794,11 @@ void Table::removeRowForBranch(tid_t tid, branch_id_t branchId) {
 void Table::createBranch(branch_id_t branch, branch_id_t parent)
 {
     _membership.addBranch(branch, parent);
+    // the child probes the indexes of the parent, which hold every version it sees so far
+    const size_t count = _indexes.size();
+    for (size_t i = 0; i < count; ++i) {
+        if (_indexes[i]->branch == parent) _indexes.push_back(std::make_shared<BranchIndex>(_indexes[i], branch));
+    }
     auto schema = _schemas.find(parent);
     if (schema != _schemas.end()) {
         // copied, since later schema changes of the parent do not reach the child

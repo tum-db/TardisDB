@@ -109,12 +109,22 @@ static void record_write(Table & table, branch_id_t branch, tid_t tid, bool dele
     }
 }
 
-void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql::SqlTuple & tuple) {
+void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql::SqlTuple & tuple,
+                 const Native::Sql::SqlTuple * previous) {
     for (auto & index : table._indexes) {
-        if (index->branch == branch) {
-            index->add(BranchIndex::key(*tuple.values[index->column]), tid);
-        }
+        if (index->branch != branch) continue;
+        std::string key = BranchIndex::key(*tuple.values[index->column]);
+        // the index (or one it inherits) holds the version the branch saw, which has the same key
+        if (previous != nullptr && BranchIndex::key(*previous->values[index->column]) == key) continue;
+        index->add(key, tid);
     }
+}
+
+static bool has_index(const Table & table, branch_id_t branch) {
+    for (auto & index : table._indexes) {
+        if (index->branch == branch) return true;
+    }
+    return false;
 }
 
 tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
@@ -349,6 +359,9 @@ static void write_in_place(tid_t tid, Native::Sql::SqlTuple & tuple, Table & tab
 // other branches prepend their version to the chain; predecessor is the version the branch saw before
 static void prepend_version(tid_t tid, branch_id_t branch, Native::Sql::SqlTuple & tuple, Table & table, const void * predecessor) {
     Database & db = table.getDatabase();
+    // read before the write, which may overwrite it
+    std::unique_ptr<Native::Sql::SqlTuple> previous;
+    if (predecessor != nullptr && has_index(table, branch)) previous = load_version(tid, table, predecessor);
     auto version_entry = get_version_entry(tid, table);
     const ident_t ident = db.getIdent(branch);
     if (overwrite_own_versions && predecessor == version_entry && version_entry->ident == ident) {
@@ -392,7 +405,7 @@ static void prepend_version(tid_t tid, branch_id_t branch, Native::Sql::SqlTuple
             store_head(table, tid, nullptr);
         }
     }
-    index_tuple(table, branch, tid, tuple);
+    index_tuple(table, branch, tid, tuple, previous.get());
     record_write(table, branch, tid);
 }
 

@@ -260,7 +260,9 @@ of each pair have one type with an order; `EXPLAIN` shows a `Merge Join` (`test/
 use: a join whose side scans a table with an index on the column of one of its equalities, in the
 branch it reads, looks up each tuple of the other side in the index (`Index Join` in `EXPLAIN`), unless
 the other side scans more than 1/32 of its tuples; `SET enable_indexjoin = off` turns it off
-(`test/index_join_test.cpp`).
+(`test/index_join_test.cpp`). A fork inherits the indexes of its parent: its index probes the parent's and holds in a tree of its
+own only the tuples that it inserts or whose key it changes; `CREATE INDEX` in the fork replaces it by
+one of its own.
 Each type has a table of the types it casts to (`sql/SqlCasts.cpp`), as `pg_cast` of PostgreSQL:
 comparisons, joins and the arithmetic cast both sides to their common type (`integer` < `bigint` <
 `numeric` < `double precision`; `char` and `varchar` of different lengths to `varchar`, without the

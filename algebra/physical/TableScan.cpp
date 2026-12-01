@@ -38,8 +38,7 @@ static void scan_run(void * state, void * function, void * context)
 static size_t index_probe(void * state)
 {
     auto * s = static_cast<TableScan::ProbeState *>(state);
-    s->candidates.clear();
-    if (const auto * tids = s->index->lookup(s->key)) s->candidates = *tids;
+    s->index->lookup(s->key, s->candidates);
     return s->candidates.size();
 }
 

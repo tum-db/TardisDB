@@ -11,8 +11,9 @@ group (unset groups are 0).
           one query (TardisDB: VERSION ALL DESCENDANTS OF main; Dolt: UNION ALL of AS OF reads) and
           with one query per branch
   loops   replay a trace of branchBench --mode=agentic (its SQL, including the column beam adds), per phase
-  indexjoin  join a table p of --probes random keys with t on a, as chain forks and updates: TardisDB with an
-          index on a in the branch it reads (built in each new leaf), Dolt through its primary key
+  indexjoin  join a table p of --probes random keys with t on a, as chain forks and updates: TardisDB with the
+          index on a that the leaf inherits (it probes main's) and, alternating with it, with one that a
+          sibling of the leaf builds; Dolt through its primary key
 
 Dolt forks from commits: every write is committed (CALL DOLT_COMMIT) before the next statement, so
 that later forks see it; the commits are timed as a phase of their own.
@@ -95,6 +96,7 @@ class Backend:
 
 class TardisDB(Backend):
     name = "tardisdb"
+    branch_indexes = True  # an index per branch, which a fork inherits
 
     def __init__(self, host, port, db):
         super().__init__()
@@ -155,6 +157,7 @@ class TardisDB(Backend):
 
 class Dolt(Backend):
     name = "dolt"
+    branch_indexes = False
 
     def __init__(self, host, port, db):
         super().__init__()
@@ -302,7 +305,7 @@ def fanout(backend, args):
 
 
 def indexjoin(backend, args):
-    """The chain of chain(); at each depth, the leaf gets its index, then the join runs in the leaf and in main"""
+    """The chain of chain(); at each depth, the join in the leaf and in main, alternating, each the mean of two medians"""
     rng = random.Random(args.seed)
     model = Model(args.groups, args.n // args.groups)
     group = [i % args.groups for i in range(args.n)]
@@ -319,7 +322,7 @@ def indexjoin(backend, args):
         return sum(values.get(group[k], 0) for k in probes)
 
     depths = sorted(set(int(d) for d in args.depths.split(",")))
-    print("system,depth,n,probes,index_ms,leaf_join_ms,leaf_hash_ms,main_join_ms,main_hash_ms,update_ms,commit_ms")
+    print("system,depth,n,probes,index_ms,leaf_join_ms,own_join_ms,leaf_hash_ms,main_join_ms,main_hash_ms,update_ms,commit_ms")
     leaf, depth = "main", 0
     for target in depths:
         while depth < target:
@@ -332,21 +335,31 @@ def indexjoin(backend, args):
                 backend.update(branch, g, value)
                 model.update(branch, g, value)
             leaf = name
-        backend.phases["index"] = 0.0
-        if leaf != "main":
-            backend.create_index(leaf)
         if depth == depths[0]:
             print(backend.join_plan(leaf), file=sys.stderr)
+        joins = {"leaf_join": lambda: backend.join_sum(leaf), "own_join": None, "leaf_hash": lambda: backend.join_sum(leaf, False),
+                 "main_join": lambda: backend.join_sum("main"), "main_hash": lambda: backend.join_sum("main", False)}
+        backend.phases["index"] = 0.0
+        if backend.branch_indexes:
+            # a sibling sees what the leaf sees and builds an index of its own; it never writes, so the chain is unchanged
+            own = f"s{depth}"
+            backend.fork(own, leaf)
+            model.fork(own, leaf)
+            backend.create_index(own)
+            joins["own_join"] = lambda: backend.join_sum(own)
+            check(f"join in {own}", backend.join_sum(own), expected(leaf))
         for branch in (leaf, "main"):
             for index in (True, False):
                 check(f"join in {branch}", backend.join_sum(branch, index), expected(branch))
-        leaf_ms = median_ms(lambda: backend.join_sum(leaf), args.runs)
-        leaf_hash_ms = median_ms(lambda: backend.join_sum(leaf, False), args.runs)
-        main_ms = median_ms(lambda: backend.join_sum("main"), args.runs)
-        main_hash_ms = median_ms(lambda: backend.join_sum("main", False), args.runs)
+        ms = {key: 0.0 for key in joins}
+        for _ in range(2):
+            for key, join in joins.items():
+                if join is not None:
+                    ms[key] += median_ms(join, args.runs) / 2
+        own_ms = f"{ms['own_join']:.3f}" if backend.branch_indexes else ""
         p = backend.phases
-        print(f"{backend.name},{depth},{args.n},{args.probes},{p.get('index', 0):.1f},{leaf_ms:.3f},{leaf_hash_ms:.3f},{main_ms:.3f},{main_hash_ms:.3f},"
-              f"{p.get('update', 0):.1f},{p.get('commit', 0):.1f}", flush=True)
+        print(f"{backend.name},{depth},{args.n},{args.probes},{p.get('index', 0):.1f},{ms['leaf_join']:.3f},{own_ms},{ms['leaf_hash']:.3f},"
+              f"{ms['main_join']:.3f},{ms['main_hash']:.3f},{p.get('update', 0):.1f},{p.get('commit', 0):.1f}", flush=True)
 
 
 _CREATE = re.compile(r"CREATE BRANCH (\w+) FROM (\w+);")

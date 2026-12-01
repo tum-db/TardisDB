@@ -16,15 +16,15 @@ static size_t index_join_lookup(void * state)
 {
     auto * s = static_cast<IndexJoin::State *>(state);
     Native::Sql::value_op_t key = Native::Sql::Value::load(s->buffer.data(), s->type);
-    s->tids = s->index->lookup(BranchIndex::key(*key));
-    return (s->tids != nullptr) ? s->tids->size() : 0;
+    s->index->lookup(BranchIndex::key(*key), s->tids);
+    return s->tids.size();
 }
 
 /// \returns The tuples of the last lookup
 static void * index_join_tids(void * state)
 {
     auto * s = static_cast<IndexJoin::State *>(state);
-    return (s->tids != nullptr) ? const_cast<tid_t *>(s->tids->data()) : nullptr;
+    return s->tids.data();
 }
 
 IndexJoin::IndexJoin(const logical_operator_t & logicalOperator,

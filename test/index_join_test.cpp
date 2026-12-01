@@ -1,7 +1,7 @@
 // The index join on a BranchIndex (an adaptive radix tree): the rows of the hash join, the plan, keys of
 // several types, NULL keys, several matches, an index of either side, more pairs and selections, a branch
 // whose index holds stale entries after updates and deletes, inserts after CREATE INDEX, three tables, the
-// size rule and the setting; and the keys of the index
+// size rule and the setting; indexes that forks inherit; and the keys of the index
 
 #include "codegen/LLVMCompat.hpp"
 #include <algorithm>
@@ -114,6 +114,65 @@ namespace {
         // master is unchanged
         EXPECT_EQ(join("SELECT io.id, ic.name FROM io, ic WHERE io.c = ic.id;"),
                   (rows_t{"(10, alice)", "(11, bob)", "(11, bob2)", "(12, bob)", "(12, bob2)"}));
+    }
+
+    TEST_F(IndexJoinTest, Inherited) {
+        auto index = [&](const std::string & table, const std::string & column, const std::string & branch) {
+            Table & t = *db->getTable(table);
+            const branch_id_t id = db->_branchMapping.at(branch);
+            return t.getIndex(t.findColumn(column, id)->index, id);
+        };
+        // the fork probes the index of master, with an empty tree of its own
+        exec("CREATE BRANCH dev FROM master;");
+        const std::string dev = "SELECT io.id, ic.name FROM io, ic VERSION dev WHERE io.c = ic.id;";
+        EXPECT_NE(plan(dev).find("ic_id_master"), std::string::npos) << plan(dev);
+        ASSERT_NE(index("ic", "id", "dev"), nullptr);
+        EXPECT_TRUE(index("ic", "id", "dev")->inherited());
+        EXPECT_EQ(index("ic", "id", "dev")->size(), 0u);
+        const rows_t before = {"(10, alice)", "(11, bob)", "(11, bob2)", "(12, bob)", "(12, bob2)"};
+        EXPECT_EQ(join(dev), before);
+        // master changes a key and inserts after the fork: entries that dev does not see
+        exec("UPDATE ic SET id = 3 WHERE name = 'bob';");
+        exec("INSERT INTO ic VALUES (2, 'erin', NULL, NULL);");
+        EXPECT_EQ(join(dev), before);
+        EXPECT_EQ(join("SELECT io.id, ic.name FROM io, ic WHERE io.c = ic.id;"),
+                  (rows_t{"(10, alice)", "(11, bob2)", "(11, erin)", "(12, bob2)", "(12, erin)"}));
+        // dev changes a key, inserts, deletes and changes another column: only the first two enter its tree
+        exec("UPDATE ic VERSION dev SET id = 1 WHERE name = 'carol';");
+        exec("INSERT INTO ic VERSION dev VALUES (2, 'frank', NULL, NULL);");
+        exec("DELETE FROM ic VERSION dev WHERE name = 'alice';");
+        exec("UPDATE ic VERSION dev SET t = 'y' WHERE name = 'bob2';");
+        EXPECT_EQ(index("ic", "id", "dev")->size(), 2u);
+        EXPECT_EQ(join(dev), (rows_t{"(10, carol)", "(11, bob)", "(11, bob2)", "(11, frank)", "(12, bob)", "(12, bob2)", "(12, frank)"}));
+        EXPECT_EQ(join("SELECT io.id, ic.name FROM io, ic VERSION dev WHERE io.note = ic.t;"), (rows_t{"(11, bob)"}));
+        // a grandchild probes master's index and dev's tree, not dev's later writes
+        exec("CREATE BRANCH feat FROM dev;");
+        EXPECT_EQ(index("ic", "id", "feat")->sources().size(), 2u);
+        exec("UPDATE ic VERSION dev SET id = 2 WHERE name = 'carol';");
+        exec("DELETE FROM ic VERSION feat WHERE name = 'frank';");
+        const std::string feat = "SELECT io.id, ic.name FROM io, ic VERSION feat WHERE io.c = ic.id;";
+        EXPECT_EQ(join(feat), (rows_t{"(10, carol)", "(11, bob)", "(11, bob2)", "(12, bob)", "(12, bob2)"}));
+        EXPECT_EQ(join(dev), (rows_t{"(11, bob)", "(11, bob2)", "(11, carol)", "(11, frank)", "(12, bob)", "(12, bob2)", "(12, carol)",
+                                     "(12, frank)"}));
+        // CREATE INDEX replaces an inherited index by one of the branch's own
+        exec("CREATE INDEX ON ic (id) VERSION feat;");
+        EXPECT_FALSE(index("ic", "id", "feat")->inherited());
+        EXPECT_TRUE(index("ic", "id", "feat")->sources().empty());
+        EXPECT_NE(plan(feat).find("ic_id_feat"), std::string::npos) << plan(feat);
+        EXPECT_EQ(join(feat), (rows_t{"(10, carol)", "(11, bob)", "(11, bob2)", "(12, bob)", "(12, bob2)"}));
+        EXPECT_THROW(exec("CREATE INDEX ON ic (id) VERSION feat;"), std::exception);
+        // an index created after a fork stays in its branch
+        exec("CREATE INDEX ON io (c);");
+        EXPECT_EQ(index("io", "c", "dev"), nullptr);
+        // a child keeps the tree it inherits when its parent replaces or drops that index
+        exec("CREATE BRANCH g2 FROM dev;");
+        exec("CREATE INDEX ON ic (id) VERSION dev;");
+        const std::string g2 = "SELECT io.id, ic.name FROM io, ic VERSION g2 WHERE io.c = ic.id;";
+        EXPECT_NE(plan(g2).find("Index Join"), std::string::npos) << plan(g2);
+        EXPECT_EQ(run(g2), run("SELECT io.id, ic.name FROM io, ic VERSION dev WHERE io.c = ic.id;"));
+        exec("DROP BRANCH dev CASCADE;");
+        EXPECT_EQ(join("SELECT io.id, ic.name FROM io, ic WHERE io.c = ic.id;"),
+                  (rows_t{"(10, alice)", "(11, bob2)", "(11, erin)", "(12, bob2)", "(12, erin)"}));
     }
 
     TEST_F(IndexJoinTest, Choice) {

@@ -218,22 +218,34 @@ private:
 /// writes of the branch only, since writes in other branches are not visible in it. Entries are
 /// candidates: readers still test visibility and the predicate, so entries of overwritten or deleted
 /// versions may remain. NULL is not indexed.
+/// A fork inherits it: lookups also probe the parent's (sources), its own tree gets only the tuples the fork inserts or rekeys
 class BranchIndex {
 public:
     BranchIndex(std::string name, size_t column, branch_id_t branch);
+
+    /// The index of \p branch, forked from \p parent, that inherits the index of the parent
+    BranchIndex(std::shared_ptr<const BranchIndex> parent, branch_id_t branch);
+
     ~BranchIndex();
 
     /// The key of a value: its bytes, order-preserving for numbers and prefix-free (strings end in a
     /// terminator); empty for NULL
     static std::string key(const Native::Sql::Value & value);
 
-    /// Adds the tuple under the key, unless it is there already
+    /// Adds the tuple under the key, unless it is there already; also beside readers of other branches
     void add(const std::string & key, tid_t tid);
 
-    /// \returns The tuples of the key, in ascending order, or nullptr
-    const std::vector<tid_t> * lookup(const std::string & key) const;
+    /// Stores the tuples of the key in \p tids, in ascending order, also those of the sources
+    void lookup(const std::string & key, std::vector<tid_t> & tids) const;
 
-    size_t size() const { return _size; }
+    /// \returns The entries of the own tree
+    size_t size() const;
+
+    /// \returns Whether a fork inherited the index (CREATE INDEX replaces it by one of the branch's own)
+    bool inherited() const { return _inherited; }
+
+    /// \returns The indexes of ancestors that lookups also probe
+    const std::vector<std::shared_ptr<const BranchIndex>> & sources() const { return _sources; }
 
     const std::string name;
     const size_t column;
@@ -246,9 +258,15 @@ private:
     };
     static void loadKey(uint64_t posting, Key & key); // the key of a leaf of the tree
 
+    /// \returns The posting of the key in the own tree, or nullptr; under the latch
+    const std::vector<tid_t> * find(const std::string & key) const;
+
     std::unique_ptr<ART_unsynchronized::Tree> _tree;
     std::deque<Posting> _postings; // their addresses are the values of the leaves
     size_t _size = 0;
+    std::vector<std::shared_ptr<const BranchIndex>> _sources;
+    bool _inherited = false;
+    mutable std::shared_mutex _latch; // exclusive for add(), shared for lookups (also from children)
 };
 
 /// AbstractTable is a base class which provides an interface to lookup columns at runtime
@@ -356,7 +374,7 @@ public:
     /// \returns The index of the branch on the column, or nullptr
     BranchIndex * getIndex(size_t column, branch_id_t branch) const;
 
-    std::vector<std::unique_ptr<BranchIndex>> _indexes;
+    std::vector<std::shared_ptr<BranchIndex>> _indexes;
 
 private:
     Database & _db;

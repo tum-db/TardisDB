@@ -36,7 +36,7 @@ public:
         const BranchIndex * index;
         Sql::SqlType type;            // of the key, not nullable
         std::vector<uint8_t> buffer;  // the key, stored by the generated code
-        const std::vector<tid_t> * tids = nullptr;
+        std::vector<tid_t> tids;      // of the last lookup, a copy: writes of the statement add to the index
     };
 
 private:

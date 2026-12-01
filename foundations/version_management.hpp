@@ -146,8 +146,9 @@ uint32_t get_visible_ranges(tid_t tid, Table & table, const BranchSet & set, boo
 
 bool is_visible(tid_t tid, Table & table, QueryContext & ctx);
 
-/// Adds the tuple, written by the branch, to the indexes of the branch
-void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql::SqlTuple & tuple);
+/// Adds the tuple, written by the branch, to the indexes of the branch, unless it has the key of \p previous, the version it saw
+void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql::SqlTuple & tuple,
+                 const Native::Sql::SqlTuple * previous = nullptr);
 
 /// Fills an index from the versions visible in its branch
 void build_index(Table & table, BranchIndex & index);
