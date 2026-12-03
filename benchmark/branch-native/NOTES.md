@@ -88,6 +88,17 @@ morsel-driven (`foundations/Parallel.*`):
   remain the merge of the groups of the workers, the copies of the rows of the common table
   expressions (`with::convertRow`, which also builds the text key of every row of a step of `UNION
   ALL`) and the compilation of each step.
+* **`COPY ... FROM` in parallel** (`CopyTableAnalyser.cpp`, `CopyFormat.cpp`): the file is read whole
+  and cut into pieces of 128 KiB between records (`splitRecords`: a line break within quotes belongs to
+  the field; data after the end marker `\.` of the text format is left out). Workers check the pieces
+  (the error of the first record that has one wins, with its line), then convert them into tuples; the
+  worker that converts the next piece in the order of the file inserts the pieces that are ready, while
+  the others convert at most two pieces per worker ahead. The thread that allocated a piece frees it
+  (freeing in the inserting thread made the insert three times slower), and a piece keeps the fields
+  that its char and varchar values point to. The offset of the null indicator of a type is cached per
+  thread (it built the LLVM type of each value that it stored). Test: `CopyTest.ReadsPiecesInParallel`.
+  `mnist_train.csv` (60,000 rows of 785 floats, 110 MB, 36 threads): 24.3 s before, 4.0 s after; the
+  check takes 0.7 s, the serial insert about 2.8 s.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

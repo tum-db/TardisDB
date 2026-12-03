@@ -11,6 +11,7 @@
 #include <functional>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 #include <limits>
 
 #include "foundations/exceptions.hpp"
@@ -1084,9 +1085,23 @@ NullableValue::NullableValue(value_op_t sqlValue, bool nullIndicator) :
 /// \returns The offset of the null indicator in a value of the nullable type
 static size_t nullIndicatorOffset(SqlType type)
 {
+    // the layouts of the types seen by the thread (a load or store of each value asks)
+    thread_local std::unordered_map<uint64_t, size_t> offsets;
+    thread_local uint64_t lastKey = UINT64_MAX;
+    thread_local size_t lastOffset = 0;
+    const uint64_t key = (uint64_t(type.typeID) << 48) | (uint64_t(type.padding[0]) << 40) | (uint64_t(type.padding[1]) << 32) | type.length;
+    if (key == lastKey) return lastOffset;
+    auto found = offsets.find(key);
+    if (found != offsets.end()) {
+        lastKey = key;
+        return lastOffset = found->second;
+    }
     auto & dataLayout = getThreadLocalCodeGen().getDefaultDataLayout();
     auto * structTy = llvm::cast<llvm::StructType>(toLLVMTy(toNullableTy(type)));
-    return dataLayout.getStructLayout(structTy)->getElementOffset(1);
+    const size_t offset = dataLayout.getStructLayout(structTy)->getElementOffset(1);
+    offsets.emplace(key, offset);
+    lastKey = key;
+    return lastOffset = offset;
 }
 
 /// \returns Zeroed bytes of at least the given size, which live as long as the process: values such

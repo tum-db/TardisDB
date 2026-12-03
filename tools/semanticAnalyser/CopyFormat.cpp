@@ -1,5 +1,7 @@
 #include "semanticAnalyser/CopyFormat.hpp"
 
+#include <algorithm>
+
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "runtime/SqlValues.hpp"
 
@@ -65,6 +67,52 @@ namespace semanticalAnalysis {
             }
         }
         return value;
+    }
+
+    size_t copyChunkBytes = 1 << 17;
+
+    std::vector<CopyChunk> splitRecords(const std::string & data, const CopyFormat & format, size_t bytes) {
+        size_t size = data.size();
+        bytes = std::max<size_t>(bytes, 1);
+        if (format.text) {
+            // \. alone on a line ends the data
+            for (size_t at = data.find("\\."); at != std::string::npos; at = data.find("\\.", at + 1)) {
+                if (at > 0 && data[at - 1] != '\n') continue;
+                size_t after = at + 2;
+                if (after < data.size() && data[after] == '\r') ++after;
+                if (after == data.size() || data[after] == '\n') { size = at; break; }
+            }
+        }
+        // a line break within quotes belongs to the field, as in CopyReader::next()
+        const bool quotes = format.csv && data.find(format.quote) < size;
+        const char quote = format.quote, escape = format.escape;
+        std::vector<CopyChunk> chunks;
+        bool inQuotes = false;
+        uint64_t lines = 0;
+        for (size_t begin = 0; begin < size;) {
+            size_t end = size;
+            if (!quotes) {
+                const size_t lineEnd = begin + bytes < size ? data.find('\n', begin + bytes - 1) : std::string::npos;
+                if (lineEnd < size) end = lineEnd + 1;
+            } else {
+                for (size_t i = begin; i < size; ++i) {
+                    const char c = data[i];
+                    if (inQuotes) {
+                        if (c == escape && i + 1 < size && (data[i + 1] == quote || data[i + 1] == escape) && (escape != quote || data[i + 1] == quote)) ++i;
+                        else if (c == quote) inQuotes = false;
+                    } else if (c == quote) {
+                        inQuotes = true;
+                    } else if (c == '\n' && i + 1 - begin >= bytes) {
+                        end = i + 1;
+                        break;
+                    }
+                }
+            }
+            chunks.push_back({begin, end, lines});
+            lines += std::count(data.begin() + begin, data.begin() + end, '\n');
+            begin = end;
+        }
+        return chunks;
     }
 
     bool CopyReader::next(std::vector<CopyField> & fields) {

@@ -36,10 +36,24 @@ namespace semanticalAnalysis {
         bool quoted = false;
     };
 
+    /// Bytes of the file per piece that a worker of COPY FROM reads
+    extern size_t copyChunkBytes;
+
+    /// A piece of the file of COPY FROM that holds whole records
+    struct CopyChunk {
+        size_t begin;
+        size_t end;
+        uint64_t lines; // before the piece
+    };
+
+    /// \returns The pieces of about \p bytes of \p data, cut between records, up to the end marker \. of the text format
+    std::vector<CopyChunk> splitRecords(const std::string & data, const CopyFormat & format, size_t bytes);
+
     /// Reads the records of a file of COPY FROM, one at a time
     class CopyReader {
     public:
-        CopyReader(std::istream & in, const CopyFormat & format) : _in(in), _format(format) { }
+        /// \p lines counts the lines of the file before \p in
+        CopyReader(std::istream & in, const CopyFormat & format, uint64_t lines = 0) : _in(in), _format(format), _lines(lines) { }
 
         /// Reads the next record into \p fields
         /// \returns false at the end of the input
