@@ -99,6 +99,10 @@ morsel-driven (`foundations/Parallel.*`):
   thread (it built the LLVM type of each value that it stored). Test: `CopyTest.ReadsPiecesInParallel`.
   `mnist_train.csv` (60,000 rows of 785 floats, 110 MB, 36 threads): 24.3 s before, 4.0 s after; the
   check takes 0.7 s, the serial insert about 2.8 s.
+* **Keys of rows only where they count**: the rows of common table expressions and set operations carry
+  the text that tells duplicates apart only for `UNION`, `INTERSECT` and `EXCEPT` without `ALL` and for a
+  recursive `UNION`, no longer for every row (`formatDouble` of each value was 40% of a step of MNIST at
+  limit 2). MNIST at limit 2, 20 hidden units, 100 steps: 24.5 s before, 20.1 s after.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

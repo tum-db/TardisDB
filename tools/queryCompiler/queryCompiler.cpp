@@ -2080,18 +2080,19 @@ namespace QueryCompiler {
             }
             return types;
         };
-        // the rows of a query in the types
-        std::function<std::vector<Row>(SetQuery &, const std::vector<Sql::SqlType> &)> evaluate =
-                [&](SetQuery & query, const std::vector<Sql::SqlType> & types) {
+        // the rows of a query in the types, with the keys that tell duplicates apart if \p keyed or a set operation needs them
+        std::function<std::vector<Row>(SetQuery &, const std::vector<Sql::SqlType> &, bool)> evaluate =
+                [&](SetQuery & query, const std::vector<Sql::SqlType> & types, bool keyed) {
             if (!query.isTerm()) {
-                auto left = evaluate(*query.left, types);
-                auto right = evaluate(*query.right, types);
+                const bool compares = keyed || query.op != "union" || !query.all;
+                auto left = evaluate(*query.left, types, compares);
+                auto right = evaluate(*query.right, types, compares);
                 return with::combineRows(query.op, query.all, std::move(left), std::move(right));
             }
             std::vector<Row> rows;
             runQuery(query.term, db, branch, transaction, temporaries, [&](Native::Sql::SqlTuple * tuple) {
                 Row row;
-                row.values = with::convertRow(*tuple, types, row.key);
+                row.values = with::convertRow(*tuple, types, row.key, keyed);
                 rows.push_back(std::move(row));
             }, nullptr);
             return rows;
@@ -2176,7 +2177,7 @@ namespace QueryCompiler {
                 next = nullptr;
                 recursive = nullptr;
             } else {
-                for (auto & row : evaluate(*nonRecursive, types)) insert(row);
+                for (auto & row : evaluate(*nonRecursive, types, removeDuplicates)) insert(row);
             }
             if (recursive != nullptr) {
                 do {
@@ -2189,7 +2190,7 @@ namespace QueryCompiler {
                     added = 0;
                     runQuery(recursive->term, db, branch, transaction, temporaries, [&](Native::Sql::SqlTuple * tuple) {
                         Row row;
-                        row.values = with::convertRow(*tuple, types, row.key);
+                        row.values = with::convertRow(*tuple, types, row.key, removeDuplicates);
                         insert(row);
                     }, describeRecursive, cte.name);
                     temporaries.bind(cte.name, nullptr);
@@ -2211,7 +2212,7 @@ namespace QueryCompiler {
         result.returnsRows = true;
         result.columnTypes = describe(query, result.columnNames);
         if (described) described(result);
-        for (auto & row : evaluate(query, result.columnTypes)) {
+        for (auto & row : evaluate(query, result.columnTypes, false)) {
             Native::Sql::SqlTuple tuple(std::move(row.values));
             ++result.rows;
             sink(&tuple);
