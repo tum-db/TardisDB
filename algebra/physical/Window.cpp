@@ -2,10 +2,13 @@
 
 #include "codegen/LLVMCompat.hpp"
 
+#include <atomic>
+
 #include <llvm/IR/DataLayout.h>
 
 #include "algebra/physical/Aggregation.hpp"
 #include "algebra/physical/Map.hpp"
+#include "algebra/physical/Pipeline.hpp"
 #include "algebra/physical/Print.hpp"
 #include "algebra/physical/Select.hpp"
 #include "algebra/physical/TableScan.hpp"
@@ -68,24 +71,12 @@ const Logical::Window & Window::logical() const
 
 bool Window::parallelInput() const
 {
-    Operator * op = child.get();
-    while (dynamic_cast<Select *>(op) != nullptr || dynamic_cast<Map *>(op) != nullptr) op = op->getChildren().front();
-    auto * scan = dynamic_cast<TableScan *>(op);
-    auto * window = dynamic_cast<Window *>(op);
-    return (scan != nullptr && scan->runsParallel()) || (window != nullptr && window->emitsParallel());
+    return fromParallelSource(child.get());
 }
 
 bool Window::emitsParallel() const
 {
-    if (Parallel::threads <= 1) return false;
-    bool computed = false;
-    for (Operator * op = _parent; op != nullptr; op = op->getParent()) {
-        if (dynamic_cast<Select *>(op) != nullptr) continue;
-        if (dynamic_cast<Map *>(op) != nullptr) { computed = true; continue; }
-        if (dynamic_cast<Aggregation *>(op) != nullptr || dynamic_cast<Window *>(op) != nullptr) return true;
-        return !computed && (dynamic_cast<TupleStream *>(op) != nullptr || dynamic_cast<Print *>(op) != nullptr);
-    }
-    return false;
+    return Parallel::threads > 1 && reachesParallelSink(*this);
 }
 
 void Window::emitRow(llvm::Value * index)
@@ -167,7 +158,8 @@ void Window::produce()
         auto & context = _codeGen.getLLVMContext();
         llvm::Function * morsel;
         {
-            FunctionGen funcGen(_codeGen.getCurrentModuleGen(), "window_morsel_" + std::to_string(_logicalOperator.getUID()), llvm::TypeBuilder<void (size_t, size_t, size_t, size_t), false>::get(context));
+            static std::atomic<uint64_t> morsels{0};
+            FunctionGen funcGen(_codeGen.getCurrentModuleGen(), "window_morsel_" + std::to_string(++morsels), llvm::TypeBuilder<void (size_t, size_t, size_t, size_t), false>::get(context));
             _context.parallelPipeline = true;
             llvm::Value * begin = funcGen.getArg(0);
             llvm::Value * end = funcGen.getArg(1);

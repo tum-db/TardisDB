@@ -120,7 +120,7 @@ void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function
             if (!failed.exchange(true)) failure = std::current_exception();
         }
     };
-    workerPool().run(std::max<size_t>(1, workers), work);
+    workerPool().run(std::max<size_t>(1, std::min(workers, total)), work); // no more workers than morsels
     if (failure) std::rethrow_exception(failure);
 }
 

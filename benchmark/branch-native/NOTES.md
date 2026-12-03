@@ -71,8 +71,23 @@ morsel-driven (`foundations/Parallel.*`):
   the serial code paths) takes morsels of 16 k tuples (`--morsel`) from an atomic counter.
 * **Scans**: if only selections lie between a `TableScan` and the result, the scan generates a
   function `table_scan_morsel(begin, end, ...)` holding the scan loop and the operators above it,
-  and the query function hands it to the workers. Plans with joins, group-by, updates, deletes or
-  inserts keep the serial code. `FunctionGen` may now be nested.
+  and the query function hands it to the workers. Plans with updates, deletes or inserts keep the
+  serial code. `FunctionGen` may now be nested.
+* **Pipelines** (`algebra/physical/Pipeline.*`): a scan (or the rows of a window) runs morsel-driven if
+  its tuples pass selections, maps and the probes of hash joins to a sink that takes the tuples of several
+  workers: the result (without maps), an aggregation or a window (groups per worker, merged after the
+  scan), or the build side of a hash join. A probe reads its table through the join's state (the
+  function of the workers cannot see the values of the query function); the build side appends to a
+  list per worker, which the join chains before it builds the table. So a GROUP BY over joins, as in the
+  steps of gradient descent in SQL-92, aggregates in all workers. A table of one morsel or less stays
+  with the serial code, which spares the workers and the code of their groups; the workers of a scan
+  are no more than its morsels. The morsel functions have names of their own (the scans of a self-join
+  share a logical id, and the second one ran the first one's function). Test:
+  `CompiledQueryTest.ParallelJoins`. MNIST (`nn2sql/mnist`, 36 threads, 20 hidden units): at limit 2000
+  (3 steps) 10.9 s before, 5.9 s after; at limit 2 (40 steps) 13.5 s before, 8.2 s after. Serial
+  remain the merge of the groups of the workers, the copies of the rows of the common table
+  expressions (`with::convertRow`, which also builds the text key of every row of a step of `UNION
+  ALL`) and the compilation of each step.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

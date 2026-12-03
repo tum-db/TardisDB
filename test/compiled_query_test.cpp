@@ -93,6 +93,47 @@ namespace {
         EXPECT_EQ(serial[1].size(), 7u);
     }
 
+    TEST_F(CompiledQueryTest, ParallelJoins) {
+        // the probes of hash joins in the workers of the scan below, the build sides into a list per worker: as with one thread
+        exec("CREATE TABLE pj ( k integer not null, g integer, v double precision, s text );");
+        exec("CREATE TABLE pd ( k integer not null, w double precision, t text );");
+        std::string values, dims;
+        for (int i = 0; i < 300; ++i) {
+            values += std::string(i ? ", " : "") + "(" + std::to_string(i % 50) + ", " + (i % 9 ? std::to_string(i % 4) : "NULL") + ", " +
+                      std::to_string(i) + ".25, 's" + std::to_string(i % 6) + "')";
+        }
+        for (int i = 0; i < 40; ++i) dims += std::string(i ? ", " : "") + "(" + std::to_string(i) + ", " + std::to_string(i) + ".5, 't" + std::to_string(i % 3) + "')";
+        exec("INSERT INTO pj VALUES " + values + ";");
+        exec("INSERT INTO pd VALUES " + dims + ";");
+        const std::vector<std::string> queries = {
+            "SELECT pj.k, pj.v, pd.t FROM pj, pd WHERE pj.k = pd.k ORDER BY 1, 2;",                              // to the result
+            "SELECT pd.t, count(*), sum(pj.v * pd.w), max(pj.s) FROM pj, pd WHERE pj.k = pd.k GROUP BY pd.t ORDER BY pd.t;",
+            "SELECT count(*), sum(a.v) FROM pj a, pj b WHERE a.k = b.k AND a.g = b.g;",                        // a self-join, both sides parallel
+            "SELECT pd.t, count(*) FROM pd, pj a, pj b WHERE pd.k = a.k AND a.k = b.g GROUP BY pd.t ORDER BY pd.t;", // a probe that builds
+            "SELECT pj.k, pd.t FROM pj LEFT OUTER JOIN pd ON pj.k = pd.k WHERE pj.v < 100 ORDER BY 1, 2;",
+            "SELECT count(*) FROM pj, pd WHERE pj.k = pd.k AND pd.w < 0;",                                    // an empty build side
+            "SELECT count(*), min(a.v) FROM pj a, (SELECT k FROM pj WHERE g = 1) b WHERE a.k = b.k;"};
+        const size_t threads = Parallel::threads, morselSize = Parallel::morselSize;
+        std::vector<rows_t> serial;
+        Parallel::threads = 1;
+        for (auto & q : queries) serial.push_back(run(q));
+        Parallel::threads = 4;
+        Parallel::morselSize = 7;
+        std::vector<rows_t> parallel;
+        for (auto & q : queries) parallel.push_back(run(q));
+        const std::string p = plan("ANALYZE SELECT pd.t, count(*) FROM pj, pd WHERE pj.k = pd.k GROUP BY pd.t;");
+        Parallel::threads = threads;
+        Parallel::morselSize = morselSize;
+        for (size_t i = 0; i < queries.size(); ++i) {
+            rows_t sorted = parallel[i];
+            if (queries[i].find("ORDER BY") == std::string::npos) std::sort(sorted.begin(), sorted.end());
+            EXPECT_EQ(sorted, serial[i]) << queries[i];
+        }
+        EXPECT_EQ(serial[0].size(), 240u);
+        EXPECT_EQ(serial[5], (rows_t{"(0)"}));
+        EXPECT_TRUE(has(p, "\"Node Type\": \"Hash Join\"")) << p;
+    }
+
     TEST_F(CompiledQueryTest, Recursion) {
         // one plan: the loop runs the steps over the working table
         const std::string p = plan("ANALYZE WITH RECURSIVE r (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM r WHERE i < 3) SELECT i FROM r;");

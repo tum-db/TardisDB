@@ -12,6 +12,8 @@
 #include "codegen/CodeGen.hpp"
 #include "foundations/StaticHashtable.hpp"
 #include "foundations/MemoryPool.hpp"
+#include "foundations/Parallel.hpp"
+#include "algebra/physical/Pipeline.hpp"
 #include "sql/SqlType.hpp"
 #include "sql/SqlValues.hpp"
 #include "sql/SqlTuple.hpp"
@@ -175,6 +177,64 @@ enum Side : size_t { Left = 0, Right = 1 };
 
 using join_pair_vec_t = HashJoin::join_pair_vec_t;
 
+void HashJoin::State::release()
+{
+    delete table;
+    table = nullptr;
+    for (List & list : lists) {
+        delete list.pool;
+        list = List();
+    }
+}
+
+HashJoin::State::~State()
+{
+    release();
+}
+
+/// Empties the lists (at each execution of the join)
+static void hash_join_begin(void * state)
+{
+    auto * s = static_cast<HashJoin::State *>(state);
+    s->release();
+    for (auto & list : s->lists) {
+        list.last = &list.first;
+        list.pool = new MemoryPool();
+    }
+}
+
+/// \returns A node of \p size zeroed bytes at the end of the list of the worker
+static void * hash_join_append(void * state, uint64_t worker, uint64_t size)
+{
+    auto & list = static_cast<HashJoin::State *>(state)->lists[worker];
+    void * node = list.pool->malloc(size);
+    *list.last = node;
+    list.last = static_cast<void **>(node); // a node begins with its next pointer
+    ++list.length;
+    return node;
+}
+
+/// Chains the lists of the workers and builds the table over them
+static void hash_join_build(void * state)
+{
+    auto * s = static_cast<HashJoin::State *>(state);
+    void * first = nullptr;
+    void ** last = &first;
+    size_t length = 0;
+    for (auto & list : s->lists) {
+        if (list.first == nullptr) continue;
+        *last = list.first;
+        last = list.last;
+        length += list.length;
+    }
+    s->table = new StaticHashtable(static_cast<StaticHashtable::Node *>(first), length);
+}
+
+static void hash_join_end(void * state)
+{
+    static_cast<HashJoin::State *>(state)->release();
+}
+
 /// \brief Calculates the joint hash of all join attributes
 template<Side side>
 static cg_hash_t genJoinHash(const join_pair_vec_t & joinPairs, const iu_value_mapping_t & values)
@@ -216,9 +276,15 @@ HashJoin::~HashJoin()
 
 void HashJoin::produce()
 {
-    // initialize the pool allocator
-    memoryPool = genMemoryPoolCreateCall();
-    listHeaderPtr = genCreateListHeader(memoryPool);
+    auto owned = std::make_unique<State>();
+    _state = owned.get();
+    _context.executionContext.acquireResource(std::move(owned));
+    _parallelBuild = fromParallelSource(_leftChild.get());
+    _state->lists.resize(_parallelBuild ? std::max<size_t>(1, Parallel::threads) : 1);
+
+    llvm::FunctionType * stateTy = llvm::FunctionType::get(_codeGen->getVoidTy(), {cg_voidptr_t::getType()}, false);
+    llvm::Value * statePtr = cg_voidptr_t::fromRawPointer(_state).getValue();
+    _codeGen.CreateCall(&hash_join_begin, stateTy, {statePtr});
 
     _leftChild->produce();
 
@@ -228,21 +294,14 @@ void HashJoin::produce()
             _emptyBuild = true;
             _rightChild->produce();
         }
-        genMemoryPoolFreeCall(memoryPool);
+        _codeGen.CreateCall(&hash_join_end, stateTy, {statePtr});
         return;
     }
 
-    // build hashtable
-    auto headerData = genListGetHeaderData(listHeaderPtr);
-
-    joinTable = genStaticHashtableCreateCall(headerData.first, headerData.second);
-//    Functions::genPrintfCall("joinTable: %p\n", joinTable);
-
+    // the table over the lists, which the probes (maybe of workers) read
+    _codeGen.CreateCall(&hash_join_build, stateTy, {statePtr});
     _rightChild->produce();
-
-    // cleanup
-    genStaticHashtableFreeCall(joinTable);
-    genMemoryPoolFreeCall(memoryPool);
+    _codeGen.CreateCall(&hash_join_end, stateTy, {statePtr});
 }
 
 void HashJoin::probeCandidate(cg_voidptr_t rawNodePtr)
@@ -329,9 +388,16 @@ void HashJoin::consumeLeft(const iu_value_mapping_t & values)
     // remember the type for further use
     listNodeTy = getListNodeTy( tuple.getType() );
 
-    // add the left tuple to the list
+    // add the left tuple to the list (of the worker)
     cg_hash_t h = genJoinHash<Left>(joinPairs, values);
-    genAppendEntryToList(memoryPool, listHeaderPtr, listNodeTy, h, tuple);
+    if (_context.parallelPipeline && !_parallelBuild) throw std::logic_error("a worker builds a hash table of one list");
+    llvm::Value * worker = _context.parallelPipeline ? static_cast<llvm::Value *>(_codeGen.getCurrentFunctionGen().getArg(2)) : _codeGen->getInt64(0);
+    const size_t size = _codeGen.getCurrentModuleGen().getDataLayout().getTypeAllocSize(listNodeTy);
+    llvm::FunctionType * appendTy = llvm::FunctionType::get(cg_voidptr_t::getType(), {cg_voidptr_t::getType(), _codeGen->getInt64Ty(), _codeGen->getInt64Ty()}, false);
+    llvm::Value * node = _codeGen.CreateCall(&hash_join_append, appendTy, {cg_voidptr_t::fromRawPointer(_state).getValue(), worker, _codeGen->getInt64(size)});
+    llvm::Value * nodePtr = _codeGen->CreatePointerCast(node, llvm::PointerType::getUnqual(listNodeTy));
+    _codeGen->CreateStore(h.getValue(), _codeGen->CreateStructGEP(listNodeTy, nodePtr, 1));
+    tuple.store(_codeGen->CreateStructGEP(listNodeTy, nodePtr, 2));
 }
 
 void HashJoin::emitUnmatched()
@@ -361,6 +427,10 @@ void HashJoin::consumeRight(const iu_value_mapping_t & values)
     }
 
     cg_hash_t h = genJoinHash<Right>(joinPairs, values);
+    // the table, read from the state, since a worker's function cannot see the values of the query function
+    llvm::Type * voidPtrTy = cg_voidptr_t::getType();
+    llvm::Value * tableField = _codeGen->CreateIntToPtr(cg_size_t(reinterpret_cast<uintptr_t>(&_state->table)).getValue(), llvm::PointerType::getUnqual(voidPtrTy));
+    cg_voidptr_t joinTable(_codeGen->CreateLoad(voidPtrTy, tableField));
 
     // create the bucket iteration code:
     // genStaticHashtableIter() will pass the current element to probeCandidate(),

@@ -9,6 +9,7 @@
 #include "foundations/Hashtable.hpp"
 #include "foundations/Parallel.hpp"
 #include "algebra/physical/Map.hpp"
+#include "algebra/physical/Pipeline.hpp"
 #include "algebra/physical/Select.hpp"
 #include "algebra/physical/TableScan.hpp"
 #include "runtime/Array.hpp"
@@ -284,11 +285,7 @@ llvm::Value * Aggregation::statePointer()
 
 bool Aggregation::parallelInput() const
 {
-    Operator * op = child.get();
-    while (dynamic_cast<Select *>(op) != nullptr || dynamic_cast<Map *>(op) != nullptr) op = op->getChildren().front();
-    auto * scan = dynamic_cast<TableScan *>(op);
-    auto * window = dynamic_cast<Window *>(op);
-    return (scan != nullptr && scan->runsParallel()) || (window != nullptr && window->emitsParallel());
+    return fromParallelSource(child.get());
 }
 
 void Aggregation::produce()

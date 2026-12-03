@@ -33,7 +33,7 @@ public:
 private:
     const Logical::Window & logical() const;
 
-    /// \returns Whether the scan or window below (through selections and maps) passes tuples from workers
+    /// \returns Whether the scan or window below (through selections, maps and probes) passes tuples from workers
     bool parallelInput() const;
 
     /// Passes the row at \p index on to the parent

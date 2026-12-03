@@ -6,6 +6,7 @@
 
 #include "codegen/LLVMCompat.hpp"
 #include "foundations/version_management.hpp"
+#include <atomic>
 #include <unordered_map>
 
 #include "sql/SqlTuple.hpp"
@@ -15,6 +16,7 @@
 #include "algebra/physical/Aggregation.hpp"
 #include "algebra/physical/Window.hpp"
 #include "algebra/physical/TupleStream.hpp"
+#include "algebra/physical/Pipeline.hpp"
 #include "foundations/Parallel.hpp"
 
 using namespace Sql;
@@ -100,7 +102,7 @@ void TableScan::produce()
         produceIndexProbe(*logicalScan.getIndex(), logicalScan.getIndexKey());
         return;
     }
-    if (Parallel::threads > 1 && isParallelPipeline()) {
+    if (runsParallel()) {
         produceParallel();
         return;
     }
@@ -271,21 +273,14 @@ void TableScan::produceIndexProbe(const BranchIndex & index, const std::string &
 
 bool TableScan::isParallelPipeline()
 {
-    // selections pass tuples on; the result operators serialise the callbacks of the workers
-    bool computed = false;
-    for (Operator * op = _parent; op != nullptr; op = op->getParent()) {
-        if (dynamic_cast<Select *>(op) != nullptr) continue;
-        if (dynamic_cast<Map *>(op) != nullptr) { computed = true; continue; }
-        if (dynamic_cast<Aggregation *>(op) != nullptr || dynamic_cast<Window *>(op) != nullptr) return true;
-        return !computed && (dynamic_cast<TupleStream *>(op) != nullptr || dynamic_cast<Print *>(op) != nullptr);
-    }
-    return false;
+    return reachesParallelSink(*this);
 }
 
 bool TableScan::runsParallel()
 {
     auto & logicalScan = static_cast<const Logical::TableScan &>(_logicalOperator);
-    return table.size() > 0 && logicalScan.getIndex() == nullptr && Parallel::threads > 1 && isParallelPipeline();
+    // a table of one morsel stays with the serial code, which saves the workers and the code of their groups
+    return table.size() > Parallel::morselSize && logicalScan.getIndex() == nullptr && Parallel::threads > 1 && isParallelPipeline();
 }
 
 void TableScan::produceParallel()
@@ -308,7 +303,9 @@ void TableScan::produceParallel()
     // the scan loop over a morsel and the operators above it form their own function
     llvm::Function * morsel;
     {
-        FunctionGen funcGen(_codeGen.getCurrentModuleGen(), "table_scan_morsel_" + std::to_string(_logicalOperator.getUID()),
+        // a name of its own: the scans of a query (e.g. both sides of a join) may share a logical id
+        static std::atomic<uint64_t> morsels{0};
+        FunctionGen funcGen(_codeGen.getCurrentModuleGen(), "table_scan_morsel_" + std::to_string(++morsels),
                             llvm::TypeBuilder<void (size_t, size_t, size_t, size_t), false>::get(context));
         _context.parallelPipeline = true;
         llvm::Value * begin = funcGen.getArg(0);

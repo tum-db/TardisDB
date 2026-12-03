@@ -49,7 +49,7 @@ public:
     /// What a scan needs before it produces tuples: false if the table is empty
     bool prepare();
 
-    /// \returns Whether the scan runs morsel-driven in the workers (its operators up to the result, or an aggregation)
+    /// \returns Whether the scan runs morsel-driven in the workers (its operators up to the sink of the pipeline)
     bool runsParallel();
 
 private:
@@ -58,8 +58,7 @@ private:
     cg_voidptr_t genGetLatestEntryCall(cg_tid_t tid, branch_id_t branchId);
     llvm::Value * genChainWalkCall(cg_tid_t tid, branch_id_t branchId);
 
-    /// The scan runs morsel-driven if only selections lie between it and the result, or selections and maps between it
-    /// and an aggregation or a window (whose workers aggregate or partition into groups of their own)
+    /// The scan runs morsel-driven if its tuples reach a sink that takes those of several workers (Pipeline.hpp)
     bool isParallelPipeline();
     void produceParallel();
     ParallelState * _parallel = nullptr;
