@@ -14,11 +14,14 @@ group (unset groups are 0).
   indexjoin  join a table p of --probes random keys with t on a, as chain forks and updates: TardisDB with the
           index on a that the leaf inherits (it probes main's) and, alternating with it, with one that a
           sibling of the leaf builds; Dolt through its primary key
+  rekey   fork f of main; then --rekeys groups add n to their key a, written by f (side fork) or after the
+          fork by main (side main), and p of --probes random keys in [0, 2n) joins t on a in f: TardisDB
+          with the index f inherits and, alternating with it, with one that a sibling of f builds
 
 Dolt forks from commits: every write is committed (CALL DOLT_COMMIT) before the next statement, so
 that later forks see it; the commits are timed as a phase of their own.
 
-Usage: compare.py --system tardisdb|dolt --mode chain|fanout|loops [options] > result.csv
+Usage: compare.py --system tardisdb|dolt --mode chain|fanout|loops|indexjoin|rekey [options] > result.csv
 """
 
 import argparse
@@ -125,6 +128,9 @@ class TardisDB(Backend):
         extra = "" if score is None else f", score = {score}"
         self.timed("update", self.sql, f"UPDATE t VERSION {self._b(branch)} SET b = {value}{extra} WHERE g = {group}")
 
+    def rekey(self, branch, group, shift):
+        self.timed("update", self.sql, f"UPDATE t VERSION {self._b(branch)} SET a = a + {shift} WHERE g = {group}")
+
     def sum(self, branch, column="b"):
         return int(self.sql(f"SELECT sum({column}) FROM t VERSION {self._b(branch)}")[0][0] or 0)
 
@@ -145,10 +151,10 @@ class TardisDB(Backend):
     def create_index(self, branch):
         self.timed("index", self.sql, f"CREATE INDEX t_a_{self._b(branch)} ON t (a) VERSION {self._b(branch)}")
 
-    def join_sum(self, branch, index=True):
+    def join_sum(self, branch, index=True, column="b"):
         self.sql(f"SET enable_indexjoin = {'on' if index else 'off'}")
         b = self._b(branch)
-        return int(self.sql(f"SELECT sum(t.b) FROM p VERSION {b}, t VERSION {b} WHERE p.k = t.a")[0][0] or 0)
+        return int(self.sql(f"SELECT sum(t.{column}) FROM p VERSION {b}, t VERSION {b} WHERE p.k = t.a")[0][0] or 0)
 
     def join_plan(self, branch):
         b = self._b(branch)
@@ -196,6 +202,13 @@ class Dolt(Backend):
         self.timed("update", write)
         self.timed("commit", self.sql, "CALL DOLT_COMMIT('-am', 'update')")
 
+    def rekey(self, branch, group, shift):
+        def write():
+            self._checkout(branch)
+            self.sql(f"UPDATE t SET a = a + {shift} WHERE g = {group}")
+        self.timed("update", write)
+        self.timed("commit", self.sql, "CALL DOLT_COMMIT('-am', 'rekey')")
+
     def sum(self, branch, column="b"):
         return int(self.sql(f"SELECT sum({column}) FROM t AS OF '{branch}'")[0][0] or 0)
 
@@ -234,9 +247,9 @@ class Dolt(Backend):
     def create_index(self, branch):
         pass  # the primary key on a, which every branch shares with its parent
 
-    def join_sum(self, branch, index=True):
+    def join_sum(self, branch, index=True, column="b"):
         hint = "" if index else "/*+ HASH_JOIN(p, t) */ "
-        return int(self.sql(f"SELECT {hint}sum(t.b) FROM p AS OF '{branch}' AS p, t AS OF '{branch}' AS t WHERE p.k = t.a")[0][0] or 0)
+        return int(self.sql(f"SELECT {hint}sum(t.{column}) FROM p AS OF '{branch}' AS p, t AS OF '{branch}' AS t WHERE p.k = t.a")[0][0] or 0)
 
     def join_plan(self, branch):
         return " ".join(str(r[0]) for r in self.sql(f"EXPLAIN SELECT sum(t.b) FROM p AS OF '{branch}' AS p, t AS OF '{branch}' AS t WHERE p.k = t.a"))
@@ -362,6 +375,52 @@ def indexjoin(backend, args):
               f"{ms['main_join']:.3f},{ms['main_hash']:.3f},{p.get('update', 0):.1f},{p.get('commit', 0):.1f}", flush=True)
 
 
+def rekey(backend, args):
+    """At each count of --rekeys, the join in f with its inherited index, with a sibling's own index and as a hash join, alternating"""
+    group = [i % args.groups for i in range(args.n)]
+    random.Random(args.seed).shuffle(group)  # as load()
+    probes = random.Random(args.seed + 1).sample(range(2 * args.n), args.probes)
+    backend.sql("CREATE TABLE p ( k INTEGER NOT NULL, PRIMARY KEY (k) )")
+    for start in range(0, len(probes), 10000):
+        backend.sql("INSERT INTO p (k) VALUES " + ", ".join(f"({k})" for k in probes[start:start + 10000]))
+    backend.after_load()
+    backend.create_index("main")
+    steps = sorted(set(int(r) for r in args.rekeys.split(",")))
+    print("system,side,groups,rekeyed,n,probes,index_ms,inherited_ms,own_ms,hash_ms,update_ms")
+    for side in ("fork", "main"):
+        fork = f"r{side}"
+        backend.fork(fork, "main")
+        writer = fork if side == "fork" else "main"
+        done = 0
+        backend.phases["update"] = 0.0
+        for target in steps:
+            while done < target:
+                backend.rekey(writer, done, args.n)
+                done += 1
+            # the keys that f sees: those of the groups that f rekeyed are shifted by n
+            shifted = done if side == "fork" else 0
+            expected = sum(k for k in probes if (k < args.n and group[k] >= shifted) or (k >= args.n and group[k - args.n] < shifted))
+            joins = {"inherited": lambda: backend.join_sum(fork, True, "a"), "own": None, "hash": lambda: backend.join_sum(fork, False, "a")}
+            backend.phases["index"] = 0.0
+            if backend.branch_indexes:
+                own = f"s{side}{target}"
+                backend.fork(own, fork)
+                backend.create_index(own)
+                joins["own"] = lambda: backend.join_sum(own, True, "a")
+            for key, join in joins.items():
+                if join is not None:
+                    check(f"{key} join in {fork} after {target} groups", join(), expected)
+            ms = {key: 0.0 for key in joins}
+            for _ in range(2):
+                for key, join in joins.items():
+                    if join is not None:
+                        ms[key] += median_ms(join, args.runs) / 2
+            own_ms = f"{ms['own']:.3f}" if backend.branch_indexes else ""
+            p = backend.phases
+            print(f"{backend.name},{side},{done},{sum(1 for g in group if g < done)},{args.n},{args.probes},{p.get('index', 0):.1f},"
+                  f"{ms['inherited']:.3f},{own_ms},{ms['hash']:.3f},{p.get('update', 0):.1f}", flush=True)
+
+
 _CREATE = re.compile(r"CREATE BRANCH (\w+) FROM (\w+);")
 _ALTER = re.compile(r"ALTER TABLE t VERSION (\w+) ADD COLUMN score INTEGER(?: NOT NULL)? DEFAULT 0;")
 _UPDATE = re.compile(r"UPDATE t VERSION (\w+) SET b = (\d+)(?:, score = (\d+))? WHERE g = (\d+);")
@@ -414,7 +473,7 @@ def loops(backend, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--system", choices=["tardisdb", "dolt"], required=True)
-    parser.add_argument("--mode", choices=["chain", "fanout", "loops", "indexjoin"], required=True)
+    parser.add_argument("--mode", choices=["chain", "fanout", "loops", "indexjoin", "rekey"], required=True)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int)
     parser.add_argument("--db", default="compare")
@@ -423,7 +482,8 @@ def main():
     parser.add_argument("--mutations", type=int, default=1000, help="loops: tuples per group, as in the trace")
     parser.add_argument("--depths", default="0,1,2,4,8,16,32,64")
     parser.add_argument("--ks", default="1,4,16,64")
-    parser.add_argument("--probes", type=int, default=10000, help="indexjoin: keys of p")
+    parser.add_argument("--probes", type=int, default=10000, help="indexjoin, rekey: keys of p")
+    parser.add_argument("--rekeys", default="0,1,2,4,8,16,32,64", help="rekey: groups whose key changes")
     parser.add_argument("--trace")
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
@@ -435,7 +495,7 @@ def main():
     start = time.perf_counter()
     backend.load(args.n, groups, args.seed)
     print(f"loaded {args.n} tuples in {time.perf_counter() - start:.1f} s", file=sys.stderr)
-    {"chain": chain, "fanout": fanout, "loops": loops, "indexjoin": indexjoin}[args.mode](backend, args)
+    {"chain": chain, "fanout": fanout, "loops": loops, "indexjoin": indexjoin, "rekey": rekey}[args.mode](backend, args)
 
 
 if __name__ == "__main__":

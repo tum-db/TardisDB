@@ -1081,6 +1081,15 @@ model on both systems. 44 minutes in all.
   index costs 5 to 16 % per join (a second tree, the merge of the postings, a second latch); at depth 0
   the leaf is main. A hash join takes 16 to 94 ms in the leaf (growing with the depth), the index join in
   main 4.3 to 5.9 ms. Dolt joins through its primary key on a, which every branch shares; not yet measured.
+* Key changes against the inherited index (`MODES=rekey`, `results/paper/compare_rekey_tardisdb.csv`,
+  as above with `--runs 21`): a fork f of main, then 1 to 64 groups (1 to 64 % of the tuples) add n to
+  a, written by f or, after the fork, by main; p holds 10,000 random keys of [0, 2n). The inherited index
+  returns stale candidates (entries of versions f overwrote, or main wrote after the fork), which fail the
+  key or the visibility test. Inherited against a sibling's own index: 1.06 to 1.17 times as long when f
+  changes the keys, 1.05 to 1.22 when main does (5.81 against 4.75 ms at 64 %); the own index takes 0.67
+  to 1.11 s to build, so it pays off after about a thousand joins. The absolute times drift between the
+  steps (4.4 to 7.3 ms), the ratios of the alternating joins less. The hash join in f grows with the
+  versions in the chains, also those that f wrote before main's steps (19 to 120 ms).
 
 # Merge policies (`MERGE BRANCH s INTO t ON CONFLICT KEEP TARGET | KEEP SOURCE`)
 

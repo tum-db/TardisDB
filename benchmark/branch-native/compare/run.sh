@@ -4,7 +4,7 @@
 # TardisDB's pgserver is built natively with LLVM 18 (NATIVE=1, LLVM_VERSION) or with LLVM 7 in the container of
 # Dockerfile (needs Docker) and runs there. Needs a Dolt binary (DOLT, e.g. from https://github.com/dolthub/dolt/releases) and a Python with psycopg2 and
 # pymysql (PYTHON). Environment: CORES (the servers, 0-17), CLIENT_CORES (the driver, 18-35), THREADS (18),
-# N (1000000), DEPTHS, KS, RUNS (5), MODES (chain fanout loops; also indexjoin), TOPOLOGIES (mcts beam bisect).
+# N (1000000), DEPTHS, KS, RUNS (5), MODES (chain fanout loops; also indexjoin rekey), TOPOLOGIES (mcts beam bisect).
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 SRC=$(git -C "$HERE" rev-parse --show-toplevel)
@@ -50,6 +50,7 @@ for system in tardisdb dolt; do
     case $mode in
       chain) drive "$OUT/compare_chain_$system.csv" --system $system --mode chain --depths "${DEPTHS:-0,1,2,4,8,16,32,64,128}" --runs "${RUNS:-5}" ;;
       indexjoin) drive "$OUT/compare_indexjoin_$system.csv" --system $system --mode indexjoin --depths "${DEPTHS:-0,1,2,4,8,16,32,64,128}" --runs "${RUNS:-5}" ;;
+      rekey) drive "$OUT/compare_rekey_$system.csv" --system $system --mode rekey --runs "${RUNS:-5}" ;;
       fanout) drive "$OUT/compare_fanout_$system.csv" --system $system --mode fanout --ks "${KS:-1,4,16,64,256}" --runs "${RUNS:-5}" ;;
       loops) for topology in ${TOPOLOGIES:-mcts beam bisect}; do
                drive "$OUT/compare_loops_${topology}_$system.csv" --system $system --mode loops --mutations 1000 --trace "$TRACES/trace_$topology.sql"
