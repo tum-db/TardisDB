@@ -7,6 +7,8 @@
 
 #include "algebra/physical/Operator.hpp"
 
+struct TableTarget;
+
 namespace Algebra {
     namespace Physical {
 
@@ -22,6 +24,12 @@ namespace Algebra {
 
         private:
             void genCallbackCall(Native::Sql::SqlTuple* nativetuple);
+
+            /// Writes the values into the row of the target in the types of its columns and appends the row
+            void genAppend(TableTarget & target, const std::vector<Sql::Value *> & tupleValues);
+
+            /// Fills a native tuple with the values and hands it to the sink
+            void genEmit(const std::vector<Sql::Value *> & tupleValues);
 
             using column_t = std::tuple<iu_p_t>;
             std::vector<column_t> columns;

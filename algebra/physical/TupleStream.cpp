@@ -8,6 +8,8 @@
 #include "sql/SqlUtils.hpp"
 #include "sql/ValueTranslator.hpp"
 #include "foundations/Parallel.hpp"
+#include "foundations/TableTarget.hpp"
+#include "sql/SqlCasts.hpp"
 
 using namespace Sql;
 
@@ -43,16 +45,65 @@ namespace Algebra {
 
         void TupleStream::consume(const iu_value_mapping_t & values, const Operator & src)
         {
+            std::vector<Sql::Value*> tupleValues;
+            for (auto &column : columns) {
+                tupleValues.emplace_back(values.at(std::get<0>(column)));
+            }
+            if (TableTarget * target = _context.tableTarget) {
+                // each worker writes a row of its own
+                genAppend(*target, tupleValues);
+                return;
+            }
+
             // workers share the native tuple and the callback
             llvm::FunctionType * lockTy = llvm::TypeBuilder<void (), false>::get(_codeGen.getLLVMContext());
             if (_context.parallelPipeline) {
                 _codeGen.CreateCall(&Parallel::lockResults, lockTy);
             }
+            genEmit(tupleValues);
 
-            std::vector<Sql::Value*> tupleValues;
-            for (auto &column : columns) {
-                tupleValues.emplace_back(values.at(std::get<0>(column)));
+            // increment tuple counter
+            llvm::Value * countPtr = _codeGen->CreatePointerCast(cg_ptr8_t::fromRawPointer(tupleCount), llvm::PointerType::getUnqual(cg_size_t::getType()));
+            cg_size_t prevCnt(_codeGen->CreateLoad(cg_size_t::getType(), countPtr));
+            _codeGen->CreateStore(prevCnt + 1ul, countPtr);
+
+            if (_context.parallelPipeline) {
+                _codeGen.CreateCall(&Parallel::unlockResults, lockTy);
             }
+        }
+
+        void TupleStream::genAppend(TableTarget & target, const std::vector<Sql::Value *> & tupleValues)
+        {
+            if (tupleValues.size() != target.types.size()) throw std::logic_error("the rows of a target have other columns than the query");
+            llvm::Value * worker = _context.parallelPipeline ? static_cast<llvm::Value *>(_codeGen.getCurrentFunctionGen().getArg(2)) : _codeGen->getInt64(0);
+            llvm::Value * row = _codeGen->CreateGEP(_codeGen->getInt8Ty(), cg_ptr8_t::fromRawPointer(target.rowBuffers.data()),
+                                                    _codeGen->CreateMul(worker, _codeGen->getInt64(target.rowSize)));
+            // each value in the type of its column, written into the row of the target
+            for (size_t c = 0; c < tupleValues.size(); ++c) {
+                const SqlType type = target.types[c];
+                const Sql::Value & given = *tupleValues[c];
+                value_op_t value;
+                if (given.type.typeID == SqlType::TypeID::UnknownID) {
+                    value = NullableValue::getNull(type);
+                } else {
+                    value = given.clone();
+                    if (!Sql::equals(value->type, type, SqlTypeEqualsMode::WithoutNullable)) {
+                        SqlType castType = type;
+                        castType.nullable = value->type.nullable;
+                        value = Sql::Casts::cast(*value, castType, Sql::Casts::Context::Assignment);
+                    }
+                    if (!Sql::isNullable(*value)) value = NullableValue::create(*value, cg_bool_t(false));
+                }
+                llvm::Value * ptr = _codeGen->CreatePointerCast(_codeGen->CreateGEP(_codeGen->getInt8Ty(), row, _codeGen->getInt64(target.offsets[c])),
+                                                                llvm::PointerType::getUnqual(toLLVMTy(type)));
+                value->store(ptr);
+            }
+            llvm::FunctionType * collectTy = llvm::TypeBuilder<void (void *, size_t), false>::get(_codeGen.getLLVMContext());
+            _codeGen.CreateCall(&TableTarget::collectRow, collectTy, {cg_voidptr_t::fromRawPointer(&target), worker});
+        }
+
+        void TupleStream::genEmit(const std::vector<Sql::Value *> & tupleValues)
+        {
 
             // Convert the Sql::Value to Native::Sql::Value
             std::vector<std::unique_ptr<Native::Sql::Value>> nativeValues;
@@ -65,15 +116,6 @@ namespace Algebra {
 
             // Call the update_tuple function in version_management.hpp
             genCallbackCall(nativetuple);
-
-            // increment tuple counter
-            llvm::Value * countPtr = _codeGen->CreatePointerCast(cg_ptr8_t::fromRawPointer(tupleCount), llvm::PointerType::getUnqual(cg_size_t::getType()));
-            cg_size_t prevCnt(_codeGen->CreateLoad(cg_size_t::getType(), countPtr));
-            _codeGen->CreateStore(prevCnt + 1ul, countPtr);
-
-            if (_context.parallelPipeline) {
-                _codeGen.CreateCall(&Parallel::unlockResults, lockTy);
-            }
         }
 
         void TupleStream::genCallbackCall(Native::Sql::SqlTuple* nativetuple) {

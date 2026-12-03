@@ -103,6 +103,26 @@ morsel-driven (`foundations/Parallel.*`):
   the text that tells duplicates apart only for `UNION`, `INTERSECT` and `EXCEPT` without `ALL` and for a
   recursive `UNION`, no longer for every row (`formatDouble` of each value was 40% of a step of MNIST at
   limit 2). MNIST at limit 2, 20 hidden units, 100 steps: 24.5 s before, 20.1 s after.
+* **Rows of common table expressions from the generated code** (`foundations/TableTarget.*`): if all
+  columns of a common table expression are of fixed size (bool, integer, bigint, numeric, date,
+  timestamp, double precision), the plan of each query that computes it casts each row to the column
+  types and writes it into a row of its worker (`TupleStream::genAppend`, without the result latch);
+  after the query, `TableTarget::flush()` appends the rows to the tables at once
+  (`insert_raw_tuples`: one latch and one capacity check per batch, the columns copied as bytes).
+  Before, each row became a native tuple, `with::convertRow` built values of the column types and
+  `insert_tuple` stored them one by one. UNION without ALL (also of the recursive query and of the
+  steps) compares the bytes of the rows, with a NULL zeroed and 0 and -0 (and the NaNs) equal, as in
+  PostgreSQL; a set operation of UNIONs computes each query into the table, others keep the rows in
+  memory as before. The plan finds the target through the sink it is given
+  (`std::function::target<TargetSink>()`), so a WITH statement inside a step passes it to its last
+  query; a query whose rows reach the sink otherwise (ORDER BY, LIMIT) hands tuples to `TargetSink`,
+  which writes them into the same rows. Test: `CteTest.RowsIntoTablesInGeneratedCode`. MNIST at limit 2
+  (36 threads): 20 hidden units, 100 steps 20.1 s before, 11.5 s after (now 57% compilation); 200 hidden
+  units, 20 steps 61.8 s before, 7.3 s after (0.41 s per step over 300 steps). The kept rows of all
+  steps take about 177 bytes each, two thirds of it the version entry of each row: 300 steps of 200
+  hidden units hold 12.3 GB. Results against the serial code and the former path on fixed data: equal
+  up to the order of the sums (relative 3e-13). Without ORDER BY, the 6,000 rows that the script
+  takes from `mnist` (LIMIT, `row_number() over ()`) depend on the order of the parallel scan.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

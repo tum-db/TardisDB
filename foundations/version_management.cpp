@@ -1,5 +1,7 @@
 #include "foundations/version_management.hpp"
 
+#include <cstring>
+
 #include <stdexcept>
 #include <atomic>
 #include <malloc.h>
@@ -127,18 +129,13 @@ static bool has_index(const Table & table, branch_id_t branch) {
     return false;
 }
 
-tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
-    tid_t tid;
-    branch_id_t branch = ctx.executionContext.branchId;
-    // the inserted values of the columns the branch converted are values of the new type
-    for (size_t column : table.getSchema(branch)) {
-        ci_p_t ci = table.getCI(column);
-        if (ci->converted() && ci->valid < tuple.values.size()) tuple.values[ci->valid] = Native::Sql::Value::castString("true", Sql::getBoolTy(false));
-    }
+/// Appends a row of the branch whose columns \p store writes (store(column, ptr)); \returns Its tid
+template<typename Store>
+static tid_t append_tuple(Table & table, branch_id_t branch, Store && store) {
     Database & db = table.getDatabase();
     size_t branch_cnt = 1 + db.getLargestBranchId();
 
-    tid = table._version_mgmt_column.size();
+    tid_t tid = table._version_mgmt_column.size();
     // grows only if the statement holds the table exclusive; otherwise it made sure there is room
     table.ensureCapacity(tid + 1);
 
@@ -170,18 +167,70 @@ tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & 
 
     // store tuple
     table.appendRow(branch);
-    size_t column_idx = 0;
-    for (auto & value : tuple.values) {
-        void * ptr = const_cast<void *>(table.getColumn(column_idx).back());
-        value->store(ptr);
-        column_idx += 1;
+    for (size_t column = 0, columns = table.getColumnCount(); column < columns; ++column) {
+        store(column, const_cast<void *>(table.getColumn(column).back()));
     }
+    return tid;
+}
+
+tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
+    branch_id_t branch = ctx.executionContext.branchId;
+    // the inserted values of the columns the branch converted are values of the new type
+    for (size_t column : table.getSchema(branch)) {
+        ci_p_t ci = table.getCI(column);
+        if (ci->converted() && ci->valid < tuple.values.size()) tuple.values[ci->valid] = Native::Sql::Value::castString("true", Sql::getBoolTy(false));
+    }
+    const tid_t tid = append_tuple(table, branch, [&](size_t column, void * ptr) {
+        if (column < tuple.values.size()) tuple.values[column]->store(ptr);
+    });
     index_tuple(table, branch, tid, tuple);
     record_write(table, branch, tid);
     // statements that start from now on scan the tuple
     table.publishRows();
 
     return tid;
+}
+
+void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, size_t count, size_t rowSize, const std::vector<size_t> & offsets) {
+    if (count == 0) return;
+    Database & db = table.getDatabase();
+    const size_t branch_cnt = 1 + db.getLargestBranchId();
+    const tid_t first = table._version_mgmt_column.size();
+    table.ensureCapacity(first + count);
+    std::vector<std::unique_ptr<VersionEntry>> entries(count);
+    for (auto & entry : entries) {
+        entry = std::make_unique<VersionEntry>();
+        entry->first = entry.get();
+        entry->next = nullptr;
+        entry->next_in_branch = nullptr;
+        entry->branch_id = branch;
+        entry->branch_visibility.resize(branch_cnt, false);
+        entry->branch_visibility.set(branch);
+        entry->creation_ts = db.getLargestBranchId();
+        entry->ident = db.getIdent(branch);
+    }
+    {
+        // as in append_tuple()
+        std::lock_guard<std::mutex> lock(table._scanLatch);
+        for (auto & entry : entries) {
+            table._head_ident.push_back(entry->ident);
+#if COMPILED_LINEAGE
+            table._head_stamp.push_back(lineage_stamp(entry->branch_id, entry->creation_ts));
+#endif
+            table._version_mgmt_column.push_back(std::move(entry));
+        }
+        for (auto & [reader, versions] : table._versionMaps) versions.insert(versions.end(), count, reader == branch ? 0 : 1);
+    }
+    const size_t columns = table.getColumnCount();
+    for (size_t r = 0; r < count; ++r) {
+        table.appendRow(branch);
+        const uint8_t * row = rows + r * rowSize;
+        for (size_t column = 0; column < columns; ++column) {
+            std::memcpy(const_cast<void *>(table.getColumn(column).back()), row + offsets[column], table.getColumn(column).getElementSize());
+        }
+        record_write(table, branch, first + r);
+    }
+    table.publishRows();
 }
 
 tid_t insert_tuple_with_branchId(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx, branch_id_t branchId) {

@@ -10,6 +10,7 @@
 #include <functional>
 
 namespace Native { namespace Sql { class SqlTuple; } }
+struct TableTarget;
 
 struct QueryContext {
     QueryContext(Database & pDB) :
@@ -35,6 +36,9 @@ struct QueryContext {
     /// what it keeps
     std::function<void(Native::Sql::SqlTuple *)> tupleSink;
     static void emitToSink(void * context, void * tuple);
+
+    /// if set, the generated code appends the result rows to its tables instead of streaming them to tupleSink
+    TableTarget * tableTarget = nullptr;
     tardisParser::ParsingContext parsingContext;
 
     static void convertToParserResult(semanticalAnalysis::SQLParserResult &dest, tardisParser::ParsingContext &source);

@@ -211,6 +211,23 @@ namespace {
         QueryCompiler::rollbackTransaction(*db, transaction);
     }
 
+    // rows of columns of fixed size go from the generated code into the temporary tables: UNION compares their bytes (NULLs, 0 and -0 equal), a narrower number is cast, and a query whose rows reach the table otherwise hands them over as tuples
+    TEST_F(CteTest, RowsIntoTablesInGeneratedCode) {
+        exec("CREATE TABLE nums ( x float, k integer );");
+        exec("INSERT INTO nums VALUES (1.5, 1), (1.5, 1), (NULL, 2), (NULL, 2), (0.0, 3), (-0.0, 3), (2.25, NULL), (2.25, NULL), (7.0, 4);");
+        EXPECT_EQ(query("WITH u AS (SELECT x, k FROM nums UNION SELECT x, k FROM nums) SELECT x, k FROM u;"),
+                  (rows_t{"(0, 3)", "(1.5, 1)", "(2.25, NULL)", "(7, 4)", "(NULL, 2)"}));
+        EXPECT_EQ(query("WITH u AS (SELECT x, k FROM nums UNION ALL SELECT x, k FROM nums) SELECT count(*), sum(x), sum(k) FROM u;"), (rows_t{"(18, 29, 32)"}));
+        EXPECT_EQ(query("WITH u AS (SELECT k FROM nums UNION ALL SELECT x FROM nums) SELECT count(*), sum(k) FROM u;"), (rows_t{"(18, 30.5)"}));
+        EXPECT_EQ(query("WITH RECURSIVE r (n, f) AS (SELECT k, x FROM nums WHERE k = 1 UNION SELECT n + 1, f * 2 FROM r WHERE n < 4) SELECT n, f FROM r;"),
+                  (rows_t{"(1, 1.5)", "(2, 3)", "(3, 6)", "(4, 12)"}));
+        EXPECT_EQ(query("WITH RECURSIVE r (n, f) AS (SELECT k, x FROM nums WHERE k = 1 UNION ALL SELECT n + 1, f * 2 FROM r WHERE n < 4) SELECT count(*), sum(f) FROM r;"),
+                  (rows_t{"(8, 45)"}));
+        EXPECT_EQ(query("WITH t AS (SELECT k FROM nums ORDER BY k LIMIT 3) SELECT k FROM t;"), (rows_t{"(1)", "(1)", "(2)"}));
+        EXPECT_EQ(query("WITH t AS (SELECT x, k FROM nums WHERE k > 1), v AS (SELECT k, sum(x) AS s FROM t GROUP BY k) SELECT k, s FROM v;"),
+                  (rows_t{"(2, NULL)", "(3, 0)", "(4, 7)"}));
+    }
+
     TEST_F(CteTest, Errors) {
         // the forms of PostgreSQL
         EXPECT_THROW(exec("WITH RECURSIVE t(n) AS (SELECT n + 1 FROM t) SELECT n FROM t;"), std::exception);

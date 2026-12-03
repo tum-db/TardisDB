@@ -6,6 +6,7 @@
 #include "queryCompiler/TableFunctions.hpp"
 #include "queryCompiler/Derivation.hpp"
 #include "semanticAnalyser/CopyFormat.hpp"
+#include "foundations/TableTarget.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1463,6 +1464,27 @@ namespace QueryCompiler {
         return values;
     }
 
+    /// The sink of a TableTarget: a plan that streams to it collects its rows in the generated code (see runSelect()); others hand their tuples to it
+    struct TargetSink {
+        TableTarget * target;
+
+        void operator()(Native::Sql::SqlTuple * tuple) const {
+            std::string key;
+            Native::Sql::SqlTuple row(convertRow(*tuple, target->types, key, false));
+            target->collect(row);
+        }
+    };
+
+    /// Collects the terms of a set operation of UNIONs into \p out, unless it mixes UNION ALL above UNION or holds INTERSECT or EXCEPT; \p distinct tells whether a UNION without ALL is allowed
+    static bool unionTerms(SetQuery & query, std::vector<SetQuery *> & out, bool distinct) {
+        if (query.isTerm()) {
+            out.push_back(&query);
+            return true;
+        }
+        if (query.op != "union" || (!query.all && !distinct)) return false;
+        return unionTerms(*query.left, out, distinct) && unionTerms(*query.right, out, distinct);
+    }
+
     } // end namespace with
 
     /// Runs a parsed query (relations of temporary tables already in master) under the latches of its statement
@@ -1490,6 +1512,9 @@ namespace QueryCompiler {
         if (described) described(result);
         if (describeOnly) return result;
 
+        // the generated code collects the rows of a common table expression for its tables (TableTarget::flush())
+        const auto * targetSink = sink.target<with::TargetSink>();
+        if (targetSink != nullptr && result.columnTypes.size() == targetSink->target->types.size()) queryContext.tableTarget = targetSink->target;
         auto queryFunc = compileQuery(text, queryTree, queryContext);
         QueryContext::constructBranchLineages(queryContext.analyzingContext.branchIds, queryContext);
         std::vector<llvm::GenericValue> args(2);
@@ -1902,10 +1927,11 @@ namespace QueryCompiler {
     }
 
     /// Computes a recursive common table expression (non-recursive query UNION ALL recursive query) in one plan: a Fixpoint
-    /// whose loop runs the step until it adds no rows; its rows go to \p row. \returns false if the plan cannot compute it
+    /// whose loop runs the step until it adds no rows; its rows go to \p target if given, else to \p row. \returns false if the plan cannot compute it
     static bool runFixpoint(const std::string & name, const std::string & initialText, const std::string & stepText,
                             const std::vector<std::pair<std::string, Sql::SqlType>> & columns, Database & db, const std::string & branch,
-                            const Transaction * transaction, TemporaryTables & temporaries, const std::function<void(Native::Sql::SqlTuple *)> & row) {
+                            const Transaction * transaction, TemporaryTables & temporaries, const std::function<void(Native::Sql::SqlTuple *)> & row,
+                            TableTarget * target) {
         namespace L = Algebra::Logical;
         Table * working;
         {
@@ -1949,6 +1975,7 @@ namespace QueryCompiler {
         std::unique_ptr<L::Operator> tree = std::make_unique<L::Result>(std::move(fixpoint), outputs);
         tree->refreshSets();
 
+        context.tableTarget = target;
         // the sink, before the code that calls it is generated
         std::exception_ptr failure;
         context.tupleSink = [&](Native::Sql::SqlTuple * tuple) {
@@ -1966,6 +1993,7 @@ namespace QueryCompiler {
         args[1].PointerVal = (void *) &context;
         QueryExecutor::executeFunction(queryFunc, args, (void *) &printFunction, true);
         if (failure) std::rethrow_exception(failure);
+        if (target != nullptr) target->flush();
         return true;
     }
 
@@ -2153,6 +2181,8 @@ namespace QueryCompiler {
             // UNION without ALL: no row twice, neither in a step nor among the steps
             const bool removeDuplicates = recursive != nullptr && !body.all;
             std::unordered_set<std::string> seen;
+            // rows of columns of fixed size go from the generated code into the tables; seen then holds their bytes
+            const bool direct = TableTarget::supports(types);
             uint64_t added = 0;
             auto insert = [&](Row & row) {
                 if (removeDuplicates && !seen.insert(row.key).second) return;
@@ -2164,18 +2194,30 @@ namespace QueryCompiler {
             // UNION ALL in one plan, whose loop runs the steps; else the steps are queries of their own
             bool compiled = false;
             if (recursive != nullptr && body.all && nonRecursive->isTerm()) {
+                std::optional<TableTarget> target;
+                if (direct) target.emplace(std::vector<Table *>{result}, types, master_branch_id, nullptr);
                 compiled = runFixpoint(cte.name, nonRecursive->term, recursive->term, columns, db, branch, transaction, temporaries,
                                        [&](Native::Sql::SqlTuple * tuple) {
                     Row row;
                     row.values = with::convertRow(*tuple, types, row.key, false);
                     Native::Sql::SqlTuple stored(std::move(row.values));
                     insert_tuple(stored, *result, insertContext);
-                });
+                }, target ? &*target : nullptr);
             }
+            std::vector<SetQuery *> unionParts;
+            const bool distinct = !nonRecursive->isTerm() && !nonRecursive->all;
             if (compiled) {
                 temporaries.release(next);
                 next = nullptr;
                 recursive = nullptr;
+            } else if (direct && with::unionTerms(*nonRecursive, unionParts, distinct)) {
+                std::vector<Table *> tables{result};
+                if (next != nullptr) tables.push_back(next);
+                TableTarget target(tables, types, master_branch_id, removeDuplicates || distinct ? &seen : nullptr);
+                for (SetQuery * part : unionParts) {
+                    runQuery(part->term, db, branch, transaction, temporaries, with::TargetSink{&target}, nullptr);
+                    target.flush();
+                }
             } else {
                 for (auto & row : evaluate(*nonRecursive, types, removeDuplicates)) insert(row);
             }
@@ -2188,11 +2230,17 @@ namespace QueryCompiler {
                     }
                     temporaries.bind(cte.name, working);
                     added = 0;
-                    runQuery(recursive->term, db, branch, transaction, temporaries, [&](Native::Sql::SqlTuple * tuple) {
-                        Row row;
-                        row.values = with::convertRow(*tuple, types, row.key, removeDuplicates);
-                        insert(row);
-                    }, describeRecursive, cte.name);
+                    if (direct) {
+                        TableTarget target({result, next}, types, master_branch_id, removeDuplicates ? &seen : nullptr);
+                        runQuery(recursive->term, db, branch, transaction, temporaries, with::TargetSink{&target}, describeRecursive, cte.name);
+                        added = target.flush();
+                    } else {
+                        runQuery(recursive->term, db, branch, transaction, temporaries, [&](Native::Sql::SqlTuple * tuple) {
+                            Row row;
+                            row.values = with::convertRow(*tuple, types, row.key, removeDuplicates);
+                            insert(row);
+                        }, describeRecursive, cte.name);
+                    }
                     temporaries.bind(cte.name, nullptr);
                     temporaries.release(working);
                 } while (added > 0);
