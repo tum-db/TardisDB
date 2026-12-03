@@ -702,7 +702,52 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
         for (size_t i = 0; i < argc; ++i) arguments.push_back(textArgument(n.children[i], name));
         return call(Function::FromString, Sql::getArrayTy(Sql::getTextTy(), true), std::move(arguments));
     }
+    // the functions of strings: their arguments, t (text) or i (integer), the first optional ones after a '['
+    struct StringFunction { Function f; std::string arguments; TypeID result; };
+    static const std::map<std::string, StringFunction> strings = {
+            {"split_part", {Function::SplitPart, "tti", TypeID::TextID}}, {"upper", {Function::TextUpper, "t", TypeID::TextID}},
+            {"lower", {Function::TextLower, "t", TypeID::TextID}}, {"length", {Function::CharLength, "t", TypeID::IntegerID}},
+            {"char_length", {Function::CharLength, "t", TypeID::IntegerID}}, {"character_length", {Function::CharLength, "t", TypeID::IntegerID}},
+            {"substr", {Function::Substring, "ti[i", TypeID::TextID}}, {"substring", {Function::Substring, "ti[i", TypeID::TextID}},
+            {"strpos", {Function::Strpos, "tt", TypeID::IntegerID}}, {"replace", {Function::TextReplace, "ttt", TypeID::TextID}},
+            {"btrim", {Function::BTrim, "t[t", TypeID::TextID}}, {"trim", {Function::BTrim, "t[t", TypeID::TextID}},
+            {"ltrim", {Function::LTrim, "t[t", TypeID::TextID}}, {"rtrim", {Function::RTrim, "t[t", TypeID::TextID}},
+            {"left", {Function::Left, "ti", TypeID::TextID}}, {"right", {Function::Right, "ti", TypeID::TextID}},
+            {"repeat", {Function::Repeat, "ti", TypeID::TextID}}, {"reverse", {Function::Reverse, "t", TypeID::TextID}},
+            {"starts_with", {Function::StartsWith, "tt", TypeID::BoolID}}};
+    auto string = strings.find(name);
+    if (string != strings.end()) {
+        const std::string & kinds = string->second.arguments;
+        const size_t optional = kinds.find('['), high = kinds.size() - (optional == std::string::npos ? 0 : 1);
+        arity(optional == std::string::npos ? high : optional, high);
+        std::string spelled = kinds;
+        spelled.erase(std::remove(spelled.begin(), spelled.end(), '['), spelled.end());
+        std::vector<exp_op_t> arguments;
+        for (size_t i = 0; i < argc; ++i) {
+            arguments.push_back(spelled[i] == 't' ? textArgument(n.children[i], name) : integerArgument(n.children[i], name));
+        }
+        TypeID result = string->second.result;
+        SqlType type = result == TypeID::IntegerID ? Sql::getIntegerTy(true) : result == TypeID::BoolID ? Sql::getBoolTy(true) : Sql::getTextTy(true);
+        return call(string->second.f, type, std::move(arguments));
+    }
+    if (name == "concat" || name == "concat_ws") {
+        if (argc == 0 || (name == "concat_ws" && argc < 2)) throw semantic_sql_error("function " + name + " takes " + (name == "concat" ? "1" : "2") + " or more arguments");
+        std::vector<exp_op_t> arguments;
+        for (size_t i = 0; i < argc; ++i) arguments.push_back(anyText(n.children[i]));
+        return call(name == "concat" ? Function::Concat : Function::ConcatWs, Sql::getTextTy(true), std::move(arguments));
+    }
     throw semantic_sql_error("function " + name + " does not exist");
+}
+
+exp_op_t ExpressionAnalyser::anyText(const Node & n)
+{
+    // a value of any type as its text, as concat and || take it
+    SqlType text = Sql::getTextTy();
+    exp_op_t e = analyse(n, isLiteral(n) ? &text : nullptr);
+    SqlType type = e->getType();
+    if (type.typeID == TypeID::UnknownID) return coerce(std::move(e), text, "a string");
+    if (isString(type)) return e;
+    return Expressions::castIfNeeded(std::move(e), Sql::getTextTy(type.nullable), Sql::Casts::Context::Explicit);
 }
 
 exp_op_t ExpressionAnalyser::operation(const Node & n)
@@ -756,16 +801,22 @@ exp_op_t ExpressionAnalyser::operation(const Node & n)
         return std::make_unique<Expressions::ArrayFunction>(f, Sql::getBoolTy(true), std::move(arrays));
     }
     if (op == "||") {
-        // array || array, array || element, element || array: by the types, a quoted constant beside an array is an array
+        // array || array, array || element, element || array: by the types; as PostgreSQL, a quoted constant beside an array is an array if spelled as one, else an element, and text beside anything else
         const Node & l = n.children[0], & r = n.children[1];
         auto arrayLike = [&](const Node & c, const Node & other) {
             if (c.kind == Kind::Array) return true;
-            if (isLiteral(c)) return c.quoted && !c.value.empty() && (c.value[0] == '{' || c.value[0] == '[');
-            (void) other;
-            return isArray(analyse(c)->getType());
+            if (!isLiteral(c)) return isArray(analyse(c)->getType());
+            const bool besideArray = other.kind == Kind::Array || (!isLiteral(other) && isArray(analyse(other)->getType()));
+            return besideArray && c.quoted && !c.value.empty() && (c.value[0] == '{' || (c.value[0] == '[' && c.value.find("]={") != std::string::npos));
         };
         bool leftArray = arrayLike(l, r), rightArray = arrayLike(r, l);
-        if (!leftArray && !rightArray) throw semantic_sql_error("operator || takes an array (TardisDB has no concatenation of text yet)");
+        if (!leftArray && !rightArray) {
+            // the concatenation of strings, also of a string and the text of another value
+            std::vector<exp_op_t> parts;
+            parts.push_back(anyText(l));
+            parts.push_back(anyText(r));
+            return std::make_unique<Expressions::ArrayFunction>(Function::ConcatOp, Sql::getTextTy(true), std::move(parts));
+        }
         std::vector<exp_op_t> arrayArgs, elementArgs, arguments;
         SqlType type;
         if (leftArray && rightArray) {

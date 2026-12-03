@@ -494,7 +494,7 @@ namespace tardisParser {
                 if (items.size() == 1) return std::move(items.front());
                 return make(Node::Kind::Row, "row", std::move(items));
             }
-            if (_token.type == Type::literal && _token.value != ":" && !(bare("+") || bare("-") || bare("/"))) {
+            if (_token.type == Type::literal && !(bare(":") || bare("+") || bare("-") || bare("/"))) { // a bare ':' bounds a slice
                 Node literal = make(Node::Kind::Literal, "", {});
                 literal.value = _token.value;
                 literal.quoted = _token.quoted;

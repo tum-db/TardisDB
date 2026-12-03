@@ -1103,6 +1103,19 @@ integer: "12.5"`, an integer takes digits only); a numeric with more digits behi
 type is rounded half away from zero. Implicit and assignment casts from strings stay refused, as in
 PostgreSQL (`UPDATE ... SET id = v`). Test: `CastTest.FromStrings`.
 
+# Functions of strings (`split_part`, `substr`, `||`, ...)
+
+`split_part`, `upper`, `lower`, `length` (`char_length`, `character_length`), `substr` (`substring`),
+`strpos`, `replace`, `btrim` (`trim`), `ltrim`, `rtrim`, `left`, `right`, `repeat`, `reverse`,
+`starts_with`, `concat` and `concat_ws`, as PostgreSQL's: the runtime of the array functions computes
+them (`callString` in `runtime/Array.cpp`), positions and lengths count the characters of UTF-8, and
+they are NULL with a NULL argument except `concat` (which skips NULLs) and `concat_ws` (NULL only for
+a NULL separator). `upper` and `lower` change ASCII letters only. `s || t` concatenates strings and the
+text of other values; beside an array, a quoted constant is an array if spelled as one (`'{d}'`), else
+an element (`'d'`), and two constants are text, as in PostgreSQL. The syntax `substring(s FROM i FOR
+n)`, `trim(BOTH ... FROM s)` and `position(t IN s)` is not parsed. A quoted `':'` was taken for the
+colon of an array slice and is a string again. Tests: `test/string_test.cpp`.
+
 # Merge policies (`MERGE BRANCH s INTO t ON CONFLICT KEEP TARGET | KEEP SOURCE`)
 
 Without a policy, a merge with a conflict changes nothing (as before). With one, every conflict takes

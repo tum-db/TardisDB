@@ -197,7 +197,8 @@ including randomised comparisons with a reference model. Statements may be issue
 at once (one agent per branch); NOTES.md, concurrent clients, describes what excludes what. In
 `pgserver`, a transaction block (`BEGIN` ... `COMMIT`) has snapshot isolation in a private branch that
 `COMMIT` merges back and `ROLLBACK` drops. Strings cast explicitly to numbers, dates and the other
-types (`CastTest.FromStrings`). Columns declared without `NOT NULL` take `NULL` values in
+types, and the string functions of PostgreSQL (`split_part`, `substr`, `replace`, `||`, ...) are there
+(`test/string_test.cpp`). Columns declared without `NOT NULL` take `NULL` values in
 every branch: `WHERE` has SQL's three-valued logic, aggregates skip `NULL`s, and `MERGE` and `DIFF`
 treat two `NULL`s as equal (`test/null_test.cpp`). Columns may be arrays of PostgreSQL (`integer[]`,
 `text[]`, ... of any number of dimensions, with their functions and operators) and of type

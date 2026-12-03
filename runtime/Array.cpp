@@ -981,8 +981,174 @@ std::vector<double> logSoftmax(const Numbers & x)
 bool isArrayArgument(const Args & a, uint32_t i) { return a.type(i).typeID == TypeID::ArrayID; }
 
 /// \returns Whether the result is NULL
+/// The byte offsets of the characters of UTF-8 text, then its length
+std::vector<size_t> characterOffsets(const std::string & s)
+{
+    std::vector<size_t> offsets;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if ((static_cast<unsigned char>(s[i]) & 0xC0) != 0x80) offsets.push_back(i);
+    }
+    offsets.push_back(s.size());
+    return offsets;
+}
+
+/// The characters from position \p first to before \p last (from 1, clamped to the text)
+std::string characters(const std::string & s, int64_t first, int64_t last)
+{
+    auto offsets = characterOffsets(s);
+    const int64_t length = static_cast<int64_t>(offsets.size()) - 1;
+    first = std::max<int64_t>(first, 1);
+    last = std::min<int64_t>(last, length + 1);
+    if (last <= first) return std::string();
+    return s.substr(offsets[first - 1], offsets[last - 1] - offsets[first - 1]);
+}
+
+/// The text without the characters of \p set at its start or end
+std::string trimCharacters(const std::string & s, const std::string & set, bool start, bool end)
+{
+    auto offsets = characterOffsets(s), setOffsets = characterOffsets(set);
+    auto inSet = [&](size_t i) {
+        std::string c = s.substr(offsets[i], offsets[i + 1] - offsets[i]);
+        for (size_t j = 0; j + 1 < setOffsets.size(); ++j) {
+            if (set.compare(setOffsets[j], setOffsets[j + 1] - setOffsets[j], c) == 0) return true;
+        }
+        return false;
+    };
+    size_t first = 0, last = offsets.size() - 1;
+    while (start && first < last && inSet(first)) ++first;
+    while (end && last > first && inSet(last - 1)) --last;
+    return s.substr(offsets[first], offsets[last] - offsets[first]);
+}
+
+bool callString(Function function, void * result, const Args & a)
+{
+    switch (function) {
+        case Function::Concat: {
+            std::string out;
+            for (uint32_t i = 0; i < a.argc; ++i) if (!a.null(i)) out += a.text(i);
+            writeText(result, out);
+            return false;
+        }
+        case Function::ConcatWs: {
+            if (a.null(0)) return true;
+            std::string separator = a.text(0), out;
+            bool first = true;
+            for (uint32_t i = 1; i < a.argc; ++i) {
+                if (a.null(i)) continue;
+                if (!first) out += separator;
+                out += a.text(i);
+                first = false;
+            }
+            writeText(result, out);
+            return false;
+        }
+        default:
+            break;
+    }
+    for (uint32_t i = 0; i < a.argc; ++i) if (a.null(i)) return true; // the other functions are strict
+    const std::string s = a.text(0);
+    switch (function) {
+        case Function::SplitPart: {
+            const std::string delimiter = a.text(1);
+            const int32_t n = a.integer(2);
+            if (n == 0) throw arrayError("field position must not be zero");
+            std::vector<std::string> fields;
+            if (delimiter.empty()) {
+                if (!s.empty()) fields.push_back(s);
+            } else {
+                size_t begin = 0;
+                for (;;) {
+                    size_t end = s.find(delimiter, begin);
+                    if (end == std::string::npos) { fields.push_back(s.substr(begin)); break; }
+                    fields.push_back(s.substr(begin, end - begin));
+                    begin = end + delimiter.size();
+                }
+            }
+            const int64_t index = n > 0 ? n - 1 : static_cast<int64_t>(fields.size()) + n;
+            writeText(result, index >= 0 && index < static_cast<int64_t>(fields.size()) ? fields[index] : std::string());
+            return false;
+        }
+        case Function::TextUpper:
+        case Function::TextLower: {
+            std::string out = s;
+            for (char & c : out) {
+                if (c >= 0 && c < 128) c = static_cast<char>(function == Function::TextUpper ? std::toupper(c) : std::tolower(c));
+            }
+            writeText(result, out);
+            return false;
+        }
+        case Function::CharLength:
+            writeInteger(result, static_cast<int32_t>(characterOffsets(s).size() - 1));
+            return false;
+        case Function::Substring: {
+            const int64_t from = a.integer(1);
+            int64_t last = std::numeric_limits<int64_t>::max();
+            if (a.argc > 2) {
+                if (a.integer(2) < 0) throw arrayError("negative substring length not allowed");
+                last = from + a.integer(2);
+            }
+            writeText(result, characters(s, from, last));
+            return false;
+        }
+        case Function::Strpos: {
+            const size_t found = s.find(a.text(1));
+            if (found == std::string::npos) { writeInteger(result, 0); return false; }
+            auto offsets = characterOffsets(s);
+            writeInteger(result, static_cast<int32_t>(std::lower_bound(offsets.begin(), offsets.end(), found) - offsets.begin()) + 1);
+            return false;
+        }
+        case Function::TextReplace: {
+            const std::string from = a.text(1), to = a.text(2);
+            if (from.empty()) { writeText(result, s); return false; }
+            std::string out;
+            size_t begin = 0;
+            for (size_t found; (found = s.find(from, begin)) != std::string::npos; begin = found + from.size()) out += s.substr(begin, found - begin) + to;
+            writeText(result, out + s.substr(begin));
+            return false;
+        }
+        case Function::BTrim:
+        case Function::LTrim:
+        case Function::RTrim: {
+            const std::string set = a.argc > 1 ? a.text(1) : std::string(" ");
+            writeText(result, trimCharacters(s, set, function != Function::RTrim, function != Function::LTrim));
+            return false;
+        }
+        case Function::Left:
+        case Function::Right: {
+            const int64_t n = a.integer(1), length = static_cast<int64_t>(characterOffsets(s).size()) - 1;
+            const int64_t count = n >= 0 ? std::min(n, length) : std::max<int64_t>(0, length + n);
+            writeText(result, function == Function::Left ? characters(s, 1, count + 1) : characters(s, length - count + 1, length + 1));
+            return false;
+        }
+        case Function::Repeat: {
+            const int32_t n = a.integer(1);
+            if (n > 0 && s.size() * static_cast<size_t>(n) > (size_t(1) << 30)) throw arrayError("requested length too large");
+            std::string out;
+            for (int32_t i = 0; i < n; ++i) out += s;
+            writeText(result, out);
+            return false;
+        }
+        case Function::Reverse: {
+            auto offsets = characterOffsets(s);
+            std::string out;
+            for (size_t i = offsets.size() - 1; i-- > 0;) out += s.substr(offsets[i], offsets[i + 1] - offsets[i]);
+            writeText(result, out);
+            return false;
+        }
+        case Function::StartsWith:
+            writeBool(result, s.compare(0, a.text(1).size(), a.text(1)) == 0 && s.size() >= a.text(1).size());
+            return false;
+        case Function::ConcatOp:
+            writeText(result, s + a.text(1));
+            return false;
+        default:
+            throw arrayError("unknown function of strings");
+    }
+}
+
 bool call(Function function, Arena * arena, SqlType resultType, void * result, const Args & a)
 {
+    if (function >= Function::SplitPart) return callString(function, result, a);
     auto elementTypeOf = [&](uint32_t i) { return ::Sql::getElementTy(a.type(i)); };
     switch (function) {
         case Function::Construct: {

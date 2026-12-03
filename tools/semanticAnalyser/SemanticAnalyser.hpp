@@ -198,6 +198,7 @@ namespace semanticalAnalysis {
 
         Expressions::exp_op_t constant(const sqlExpressions::Node & n, Sql::SqlType type);
         Expressions::exp_op_t coerce(Expressions::exp_op_t e, Sql::SqlType target, const std::string & what);
+        Expressions::exp_op_t anyText(const sqlExpressions::Node & n);
         std::pair<Expressions::exp_op_t, Expressions::exp_op_t> typedPair(const sqlExpressions::Node & l, const sqlExpressions::Node & r, const std::string & what);
         Expressions::exp_op_t arrayConstructor(const sqlExpressions::Node & n, const Sql::SqlType * expected);
         Expressions::exp_op_t integerArgument(const sqlExpressions::Node & n, const std::string & what);

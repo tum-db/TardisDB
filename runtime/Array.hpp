@@ -178,6 +178,25 @@ enum class Function : uint32_t {
     SoftmaxCceP,    // softmaxccep(a, labels): its gradient, softmax(a) - labels
     HighestPosition,// highestposition(a): the offset (from 0) of the first greatest element
     Unbroadcast,    // unbroadcast(g, x): an array g summed to the number x, or a number g repeated in the shape of the array x
+    // strings, as PostgreSQL's functions: positions and lengths count the characters of UTF-8
+    SplitPart,      // split_part(s, delimiter, n): field n, counted from the end if negative
+    TextUpper,      // upper(s), of ASCII letters
+    TextLower,      // lower(s), of ASCII letters
+    CharLength,     // length(s), char_length(s)
+    Substring,      // substr(s, from [, count]), substring(s, from [, count])
+    Strpos,         // strpos(s, sub): the position of the first occurrence, 0 if none
+    TextReplace,    // replace(s, from, to): every occurrence
+    BTrim,          // btrim(s [, characters]), trim(s [, characters]): from both ends
+    LTrim,          // ltrim(s [, characters])
+    RTrim,          // rtrim(s [, characters])
+    Left,           // left(s, n): the first n characters, all but the last -n if negative
+    Right,          // right(s, n): the last n characters, all but the first -n if negative
+    Repeat,         // repeat(s, n)
+    Reverse,        // reverse(s)
+    StartsWith,     // starts_with(s, prefix)
+    Concat,         // concat(s, ...): of the arguments that are not NULL
+    ConcatWs,       // concat_ws(separator, s, ...)
+    ConcatOp,       // s || t: NULL if either is NULL
 };
 
 /// The numbers of an array (of integer, bigint, numeric or double precision elements) as doubles, with its shape
