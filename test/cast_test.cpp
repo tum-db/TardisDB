@@ -1,4 +1,4 @@
-// The casts of sql/SqlCasts.hpp: contexts, common types, implicit, explicit and assignment casts (also to strings), joins, run-time errors
+// The casts of sql/SqlCasts.hpp: contexts, common types, implicit, explicit and assignment casts (also to and from strings), joins, run-time errors
 
 #include "codegen/LLVMCompat.hpp"
 #include <algorithm>
@@ -73,7 +73,7 @@ namespace {
         EXPECT_TRUE(Sql::Casts::canCast(Sql::getCharTy(4), Sql::getTextTy(), Context::Implicit));
         EXPECT_FALSE(Sql::Casts::canCast(Sql::getTextTy(), Sql::getVarcharTy(5), Context::Implicit));
         EXPECT_TRUE(Sql::Casts::canCast(Sql::getTextTy(), Sql::getVarcharTy(5), Context::Explicit));
-        EXPECT_FALSE(Sql::Casts::canCast(Sql::getTextTy(), Sql::getIntegerTy(), Context::Explicit));
+        EXPECT_TRUE(Sql::Casts::canCast(Sql::getTextTy(), Sql::getIntegerTy(), Context::Explicit)); // parsed, see FromStrings
         EXPECT_FALSE(Sql::Casts::canCast(Sql::getDateTy(), Sql::getIntegerTy(), Context::Explicit));
         EXPECT_FALSE(Sql::Casts::canCast(Sql::getIntegerTy(), Sql::getTextTy(), Context::Implicit));
         EXPECT_TRUE(Sql::Casts::canCast(Sql::getIntegerTy(), Sql::getTextTy(), Context::Assignment));
@@ -141,13 +141,41 @@ namespace {
                   (rows_t{"(-3, -3, -2.5)", "(2, 2, 1.5)", "(2, 2, 2.0)"}));
         EXPECT_EQ(run("SELECT CAST(id AS integer), CAST(d AS bigint) FROM cb WHERE id = 2;"), (rows_t{"(2, 2)"}));
         EXPECT_EQ(run("SELECT v::text FROM ci WHERE id = 1;"), (rows_t{"(one)"}));
-        EXPECT_THROW(exec("SELECT CAST(t AS integer) FROM cb;"), std::exception);
+        EXPECT_THROW(exec("SELECT CAST(t AS integer) FROM cb;"), std::exception); // 'one' is no integer
         // to strings as PostgreSQL writes the values, truncated to the length; NULL stays NULL
         EXPECT_EQ(run("SELECT CAST(id AS text), CAST(n AS text), CAST(d AS varchar(3)), CAST(id > 1 AS text), CAST(id * 1000000000000000 AS text) "
                       "FROM ci WHERE id < 3;"), (rows_t{"(1, 1.50, 1.5, false, 1000000000000000)", "(2, 2.00, 2, true, 2000000000000000)"}));
         EXPECT_EQ(run("SELECT CAST(n AS text) FROM ci WHERE n IS NULL;"), (rows_t{"(NULL)"}));
         EXPECT_EQ(run("SELECT CAST(1::int AS text), CAST('{1,2}'::int[] AS text), CAST('2026-11-27'::date AS char(10));"),
                   (rows_t{"(1, {1,2}, 2026-11-27)"}));
+    }
+
+    TEST_F(CastTest, FromStrings) {
+        // explicit casts of strings parse them as INSERT does, around white space; NULL stays NULL
+        exec("CREATE TABLE cs ( id integer not null, t text, v varchar(20), c char(8) );");
+        exec("INSERT INTO cs VALUES (1, ' 19.99 ', '42', 'true'), (2, '-7', '2026-12-02', 'f'), (3, NULL, '{1,2,3}', 'maybe');");
+        // more digits behind the point than the type has: rounded half away from zero
+        EXPECT_EQ(run("SELECT id, CAST(t AS numeric(10, 2)), CAST(t AS double precision), t::numeric(10, 1) FROM cs;"),
+                  (rows_t{"(1, 19.99, 19.99, 20.0)", "(2, -7.00, -7, -7.0)", "(3, NULL, NULL, NULL)"}));
+        EXPECT_EQ(run("SELECT CAST(v AS integer), CAST(v AS bigint) + 1 FROM cs WHERE id = 1;"), (rows_t{"(42, 43)"}));
+        EXPECT_EQ(run("SELECT CAST(v AS date), CAST(v AS timestamp) FROM cs WHERE id = 2;"), (rows_t{"(2026-12-02, 2026-12-02 00:00:00)"}));
+        EXPECT_EQ(run("SELECT id FROM cs WHERE id < 3 AND CAST(c AS boolean);"), (rows_t{"(1)"}));
+        EXPECT_EQ(run("SELECT CAST(v AS integer[]) FROM cs WHERE id = 3;"), (rows_t{"({1,2,3})"}));
+        // text of no value of the type ends the statement; they are explicit casts only
+        auto error = [&](const std::string & sql) {
+            try {
+                exec(sql);
+            } catch (const std::exception & e) {
+                return std::string(e.what());
+            }
+            return std::string("no error");
+        };
+        EXPECT_EQ(error("SELECT CAST(v AS integer) FROM cs WHERE id = 2;"), "invalid input syntax for type integer: \"2026-12-02\"");
+        EXPECT_EQ(error("SELECT CAST(t AS integer) FROM cs WHERE id = 1;"), "invalid input syntax for type integer: \" 19.99 \"");
+        EXPECT_EQ(error("SELECT CAST(c AS boolean) FROM cs;"), "invalid input syntax for type boolean: \"maybe\"");
+        EXPECT_THROW(exec("UPDATE cs SET id = v;"), std::exception);
+        EXPECT_EQ(Sql::Casts::canCast(Sql::getTextTy(), Sql::getIntegerTy(), Context::Explicit), true);
+        EXPECT_EQ(Sql::Casts::canCast(Sql::getTextTy(), Sql::getIntegerTy(), Context::Assignment), false);
     }
 
     TEST_F(CastTest, Assignment) {

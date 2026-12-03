@@ -1091,6 +1091,18 @@ model on both systems. 44 minutes in all.
   steps (4.4 to 7.3 ms), the ratios of the alternating joins less. The hash join in f grows with the
   versions in the chains, also those that f wrote before main's steps (19 to 120 ms).
 
+# Casts from strings (`CAST(t AS integer)`, `t::numeric(10,2)`)
+
+A string (`text`, `varchar`, `char`) casts explicitly to `integer`, `bigint`, `numeric`, `double
+precision`, `boolean`, `date`, `timestamp` and arrays, as PostgreSQL's casts by the input functions of
+the types: the generated code calls the runtime (`parseText` in `sql/SqlCasts.cpp`), which parses the
+text with the function that parses the values of `INSERT` (`Native::Sql::Value::castString`) and
+stores the value, as the casts to strings call the runtime to format theirs. White space around the
+value is ignored; text of no value of the type ends the statement (`invalid input syntax for type
+integer: "12.5"`, an integer takes digits only); a numeric with more digits behind the point than its
+type is rounded half away from zero. Implicit and assignment casts from strings stay refused, as in
+PostgreSQL (`UPDATE ... SET id = v`). Test: `CastTest.FromStrings`.
+
 # Merge policies (`MERGE BRANCH s INTO t ON CONFLICT KEEP TARGET | KEEP SOURCE`)
 
 Without a policy, a merge with a conflict changes nothing (as before). With one, every conflict takes
