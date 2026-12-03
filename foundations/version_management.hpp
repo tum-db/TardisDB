@@ -199,6 +199,19 @@ std::unique_ptr<Native::Sql::SqlTuple> complete_tuple(const Table & table,
 size_t add_branch_column(Table & table, branch_id_t branch, const std::string & name, Sql::SqlType type,
                          const Native::Sql::Value & defaultValue);
 
+/// ALTER TABLE t VERSION b ALTER COLUMN c TYPE: a new column of the type in the place of c in the branch, whose versions convert c (with \p conversion over \p columns) on read until written. \returns Its position
+size_t alter_column_type(Table & table, branch_id_t branch, size_t column, Sql::SqlType type, const std::string & conversion,
+                         std::vector<std::pair<std::string, size_t>> columns);
+
+/// Undoes alter_column_type() of \p column in the branch: the branch has the replaced column again
+void revert_column_type(Table & table, branch_id_t branch, size_t column);
+
+/// \returns Whether the tuple holds the value of the column, i.e. the column is not converted, or the version was written with it
+bool holds_value(const Table & table, const Native::Sql::SqlTuple & tuple, size_t column);
+
+/// Drops the indexes of the branch on the column (whose values ALTER COLUMN ... TYPE replaced)
+void drop_column_indexes(Table & table, branch_id_t branch, size_t column);
+
 /// The outcome of MERGE BRANCH src INTO dst
 struct MergeResult {
     size_t updated = 0;

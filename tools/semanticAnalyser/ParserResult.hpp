@@ -135,6 +135,8 @@ namespace semanticalAnalysis {
         ColumnSpec column;
         std::string defaultValue;
         bool hasDefault = false;
+        bool alterType = false;  // ALTER [ COLUMN ] c [ SET DATA ] TYPE type [ USING expression ]
+        std::string conversion;  // the expression of USING, or empty
     };
 
     struct SQLParserResult {

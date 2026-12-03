@@ -1,3 +1,4 @@
+#include <regex>
 #include <algorithm>
 #include <functional>
 
@@ -2281,7 +2282,39 @@ namespace tardisParser {
         return e;
     }
 
+    /// Reads ALTER TABLE t [ VERSION b ] ALTER [ COLUMN ] c [ SET DATA ] TYPE type [ USING expression ]: \returns Whether the statement is one
+    static bool parseAlterColumnType(ParsingContext & context, const std::string & statement) {
+        static const std::regex alter(R"(^\s*alter\s+table\s+([A-Za-z]\w*)(?:\s+version\s+([A-Za-z]\w*))?\s+alter\s+(?:column\s+)?([A-Za-z]\w*)\s+(?:set\s+data\s+)?type\s+(.+?)(?:\s+using\s+(.+?))?\s*;?\s*$)",
+                                      std::regex::icase);
+        static const std::regex type(R"(^([a-z][a-z ]*?)\s*(?:\(\s*(\d+)\s*(?:,\s*(\d+)\s*)?\))?\s*(\[\])?$)");
+        std::smatch match;
+        if (!std::regex_match(statement, match, alter)) return false;
+        std::string spelled;
+        std::transform(match[4].first, match[4].second, std::back_inserter(spelled), ::tolower);
+        std::smatch parts;
+        if (!std::regex_match(spelled, parts, type)) throw syntactical_error("Expected a type, found '" + match[4].str() + "'");
+        auto stmt = new AlterTableStatement();
+        context.opType = ParsingContext::OpType::AlterTable;
+        context.alterTableStmt = stmt;
+        stmt->relation.name = match[1];
+        stmt->relation.version = match[2].matched ? match[2].str() : context.defaultBranch;
+        stmt->add = false;
+        stmt->alterType = true;
+        stmt->column.name = match[3];
+        stmt->column.type = parts[1];
+        if (stmt->column.type == "double precision") stmt->column.type = "double";
+        if (stmt->column.type == "character varying") stmt->column.type = "varchar";
+        if (parts[4].matched) stmt->column.type += "[]";
+        stmt->column.length = parts[2].matched ? std::stoi(parts[2]) : 0;
+        stmt->column.precision = parts[3].matched ? std::stoi(parts[3]) : 0;
+        stmt->column.nullable = true;
+        stmt->conversion = match[5].matched ? match[5].str() : "";
+        context.state = State::Done;
+        return true;
+    }
+
     void SQLParser::parseStatement(ParsingContext &context, std::string statement) {
+        if (parseAlterColumnType(context, statement)) return;
 
         std::stringstream in(statement);
         // Initialize Tokenizer

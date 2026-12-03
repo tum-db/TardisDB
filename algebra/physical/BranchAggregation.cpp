@@ -657,13 +657,16 @@ iu_value_mapping_t BranchAggregation::genLoad(cg_tid_t tid, llvm::Value * tupleP
     if (tuplePtr != nullptr) {
         isInPlace = _codeGen->CreateIsNull(tuplePtr);
     }
+    // the column at a position, in place or in the version; a converted column converts the versions without a value
+    auto elemPtrOf = [&](size_t column) -> llvm::Value * {
+        ci_p_t of = _table.getCI(column);
+        llvm::Type * ofTy = llvm::ArrayType::get(toLLVMTy(of->type), _table.size());
+        llvm::Value * elemPtr = _codeGen->CreateGEP(ofTy, createPointerValue(of->column->front(), ofTy), {cg_size_t(0ul), tid});
+        if (tuplePtr == nullptr) return elemPtr;
+        return _codeGen->CreateSelect(isInPlace, elemPtr, genVersionAttributePtr(_table, tuplePtr, column));
+    };
     for (auto & [iu, ci, index, columnTy, columnPtr] : _columns) {
-        llvm::Value * elemPtr = _codeGen->CreateGEP(columnTy, columnPtr, {cg_size_t(0ul), tid});
-        if (tuplePtr != nullptr) {
-            llvm::Value * versionPtr = genVersionAttributePtr(_table, tuplePtr, index);
-            elemPtr = _codeGen->CreateSelect(isInPlace, elemPtr, versionPtr);
-        }
-        _loaded.push_back(Value::load(elemPtr, ci->type));
+        _loaded.push_back(_conversions.load(ci, elemPtrOf));
         values[iu] = _loaded.back().get();
     }
     return values;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstdint>
 #include <vector>
 #include <map>
 #include <unordered_map>
@@ -56,6 +57,12 @@ struct ColumnInformation {
     ident_t addedUnder = invalid_ident;
     /// the stored value a version without a value for the column reads
     std::vector<uint8_t> defaultValue;
+    /// a column that ALTER COLUMN ... TYPE converted: the column it replaces, the hidden column that tells which versions hold the value (the others convert on read)
+    size_t replaces = SIZE_MAX, valid = SIZE_MAX;
+    /// the conversion, an expression (USING), and the columns its names denote, as the branch had them
+    std::string conversion;
+    std::vector<std::pair<std::string, size_t>> conversionColumns;
+    bool converted() const { return valid != SIZE_MAX; }
 };
 
 using ci_p_t = const ColumnInformation *;
@@ -288,6 +295,12 @@ public:
     /// Removes the column from the schema of the branch (ALTER TABLE ... DROP COLUMN); its storage
     /// stays, since other branches may have it
     void dropBranchColumn(branch_id_t branch, size_t column);
+
+    /// Puts \p column in the place of \p replaced in the schema of the branch (ALTER COLUMN ... TYPE, and its MERGE)
+    void replaceInSchema(branch_id_t branch, size_t replaced, size_t column);
+
+    /// Records that \p column converts \p replaced and that the hidden \p valid tells which versions hold its values
+    void setConversion(size_t column, size_t replaced, size_t valid, std::string conversion, std::vector<std::pair<std::string, size_t>> columns);
 
     /// Adds the column to the schema of the branch (MERGE takes over the columns of the source)
     void addToSchema(branch_id_t branch, size_t column);

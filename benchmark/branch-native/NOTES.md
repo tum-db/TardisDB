@@ -1091,6 +1091,37 @@ model on both systems. 44 minutes in all.
   steps (4.4 to 7.3 ms), the ratios of the alternating joins less. The hash join in f grows with the
   versions in the chains, also those that f wrote before main's steps (19 to 120 ms).
 
+# Type changes (`ALTER TABLE t [VERSION b] ALTER [COLUMN] c [SET DATA] TYPE type [USING e]`)
+
+The branch gets a new column of the type in the place of c (`alter_column_type`), and a hidden boolean
+column that tells which versions hold its value; c stays for the other branches. A version without the
+value (written before the change, or merged into the branch from one without the column) converts c on
+read with `CAST((e) AS type)` over the columns the branch had (`Conversions`, compiled into `TableScan`,
+`BranchDiff` and `BranchAggregation`). Every write of the branch holds the value: an update stores the
+converted value it read, so a later write of an input of e leaves it as it was. The statement then
+scans the branch, which checks the conversion (a failure, e.g. a division by zero or a NULL for a NOT
+NULL column, undoes the change), and with `SET alter_column_type = eager` (the default) rewrites the
+branch (`UPDATE t VERSION b SET c = c`); `lazy` leaves the versions as they are.
+
+* `MERGE` puts the converted column in the place of c in the target, whose own versions then convert;
+  a tuple of which one side changed an input of e while the other wrote the converted value conflicts
+  (`KEEP TARGET | SOURCE` takes that side's value). So an eager change conflicts with every tuple the
+  other side changed since the fork, a lazy one only with those the branch wrote.
+* An index cannot convert: `CREATE INDEX` on a converted column fails while versions convert on read
+  (`UPDATE ... SET c = c` writes them), and `MERGE` into a branch with such an index fails for tuples
+  without the value. The branch's indexes on c are dropped.
+* `USING split_part(price, ' ', 1)::numeric` converts text with a unit (see Casts from strings and
+  Functions of strings), as a migration written for PostgreSQL does (`AlterTypeTest.Migration`).
+* 1M tuples (`compare/altertype.py`, Release, `INTERVAL_VISIBILITY=ON`, 18 threads), integer to
+  numeric(12,2) by `b * 0.01`, `sum(b)` before 3.8 ms (main) and 4.7 ms (a fork without writes):
+
+| | ALTER | sum(b) after | UPDATE SET b = b | sum(b) then |
+|---|---|---|---|---|
+| eager, main | 168 ms | 4.5 ms | | |
+| eager, fork | 269 ms | 11.0 ms (a version per tuple) | | |
+| lazy, main | 13 ms | 6.1 ms | 101 ms | 4.3 ms |
+| lazy, fork | 14 ms | 8.2 ms | 257 ms | 10.9 ms |
+
 # Casts from strings (`CAST(t AS integer)`, `t::numeric(10,2)`)
 
 A string (`text`, `varchar`, `char`) casts explicitly to `integer`, `bigint`, `numeric`, `double
@@ -1101,7 +1132,7 @@ stores the value, as the casts to strings call the runtime to format theirs. Whi
 value is ignored; text of no value of the type ends the statement (`invalid input syntax for type
 integer: "12.5"`, an integer takes digits only); a numeric with more digits behind the point than its
 type is rounded half away from zero. Implicit and assignment casts from strings stay refused, as in
-PostgreSQL (`UPDATE ... SET id = v`). Test: `CastTest.FromStrings`.
+PostgreSQL (`UPDATE ... SET id = v`). Tests: `CastTest.FromStrings`, `AlterTypeTest.FromText`.
 
 # Functions of strings (`split_part`, `substr`, `||`, ...)
 

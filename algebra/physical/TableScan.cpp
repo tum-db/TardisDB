@@ -82,6 +82,13 @@ TableScan::TableScan(const logical_operator_t & logicalOperator, Table & table, 
 TableScan::~TableScan()
 { }
 
+bool TableScan::convertsIn(ci_p_t ci) const
+{
+    // a branch without the column in its schema keeps the stored values, also in its writes
+    const auto & schema = table.getSchema(branchId);
+    return std::find(schema.begin(), schema.end(), ci->index) != schema.end();
+}
+
 void TableScan::produce()
 {
     auto & funcGen = _codeGen.getCurrentFunctionGen();
@@ -161,10 +168,18 @@ void TableScan::produce(cg_tid_t tid, branch_id_t branchId) {
                 elemPtr = getMasterElemPtr(tid,column);
             }
 
-            // calculate the SQL value pointer
-
-            // load the SQL value, of a nullable column with its null indicator
-            std::get<4>(column) = Value::load(elemPtr, ci->type);
+            // load the SQL value, of a nullable column with its null indicator; a converted column may convert others
+            if (ci->converted() && convertsIn(ci)) {
+                std::get<4>(column) = _conversions.load(ci, [&](size_t index) -> llvm::Value * {
+                    if (index == ci->index) return elemPtr;
+                    ci_p_t other = table.getCI(index);
+                    llvm::Type * otherTy = llvm::ArrayType::get(toLLVMTy(other->type), table.size());
+                    column_t read(other, otherTy, createPointerValue(other->column->front(), otherTy), index, nullptr);
+                    return branchId != master_branch_id ? getBranchElemPtr(tid, read, resultPtr, ptrIsNotNull) : getMasterElemPtr(tid, read);
+                });
+            } else {
+                std::get<4>(column) = Value::load(elemPtr, ci->type);
+            }
 
             // map the value to the according iu
             values[iu] = std::get<4>(column).get();

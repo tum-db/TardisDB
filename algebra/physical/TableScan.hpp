@@ -2,6 +2,7 @@
 #pragma once
 
 #include "algebra/physical/Operator.hpp"
+#include "algebra/physical/Conversion.hpp"
 #include "foundations/Database.hpp"
 #include "sql/SqlValues.hpp"
 
@@ -69,6 +70,9 @@ private:
     llvm::Value *tupleToElemPtr(cg_voidptr_t &ptr, column_t &column);
 
     cg_bool_t isVisible(cg_tid_t tid, cg_branch_id_t branchId);
+    /// \returns Whether the scanned branch has the converted column, whose versions without a value convert on read
+    bool convertsIn(ci_p_t ci) const;
+
     llvm::Value *getMasterElemPtr(cg_tid_t &tid, column_t &column);
     llvm::Value *getBranchElemPtr(cg_tid_t &tid, column_t &column, cg_voidptr_t &resultPtr, cg_bool_t &ptrIsNotNull);
 
@@ -76,6 +80,7 @@ private:
     branch_id_t branchId;
 
     std::vector<column_t> columns;
+    Conversions _conversions{table};
     Sql::value_op_t tidSqlValue;
 };
 

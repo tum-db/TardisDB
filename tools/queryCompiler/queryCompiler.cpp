@@ -840,6 +840,7 @@ namespace QueryCompiler {
 
     namespace settings {
         thread_local bool hashJoin = true, mergeJoin = true; // enable_indexjoin: Algebra::indexJoin()
+        thread_local bool eagerConversion = true;            // alter_column_type: eager (rewrites the branch) or lazy
 
         static void apply() {
             Algebra::joinMethod() = (!hashJoin && mergeJoin) ? Algebra::JoinMethod::Merge : Algebra::JoinMethod::Hash;
@@ -851,6 +852,11 @@ namespace QueryCompiler {
         std::transform(name.begin(), name.end(), std::back_inserter(n), ::tolower);
         std::transform(value.begin(), value.end(), std::back_inserter(v), ::tolower);
         if (v.size() >= 2 && v.front() == '\'' && v.back() == '\'') v = v.substr(1, v.size() - 2);
+        if (n == "alter_column_type") {
+            if (v != "eager" && v != "lazy" && v != "default") throw std::invalid_argument("parameter \"" + n + "\" is eager or lazy");
+            settings::eagerConversion = (v != "lazy");
+            return true;
+        }
         if (n != "enable_hashjoin" && n != "enable_mergejoin" && n != "enable_indexjoin") return false;
         bool on;
         if (v == "on" || v == "true" || v == "1" || v == "default") on = true;
@@ -871,14 +877,15 @@ namespace QueryCompiler {
         if (n == "enable_hashjoin") return settings::hashJoin ? "on" : "off";
         if (n == "enable_mergejoin") return settings::mergeJoin ? "on" : "off";
         if (n == "enable_indexjoin") return Algebra::indexJoin() ? "on" : "off";
+        if (n == "alter_column_type") return settings::eagerConversion ? "eager" : "lazy";
         return "";
     }
 
     Timing compileAndExecute(const std::string &query, Database &db, void *callbackFunction) {
         timing::Statement clock;
         {
-            // SET enable_hashjoin | enable_mergejoin | enable_indexjoin = on | off (pgserver handles SET itself)
-            static const std::regex set(R"(^\s*set\s+(?:session\s+)?(enable_hashjoin|enable_mergejoin|enable_indexjoin)\s*(?:=|\s+to\s+)\s*('?\w+'?)\s*;?\s*$)", std::regex::icase);
+            // SET enable_hashjoin | enable_mergejoin | enable_indexjoin = on | off, alter_column_type = eager | lazy (pgserver handles SET itself)
+            static const std::regex set(R"(^\s*set\s+(?:session\s+)?(enable_hashjoin|enable_mergejoin|enable_indexjoin|alter_column_type)\s*(?:=|\s+to\s+)\s*('?\w+'?)\s*;?\s*$)", std::regex::icase);
             std::smatch match;
             if (std::regex_match(query, match, set)) {
                 setSetting(match[1].str(), match[2].str());
@@ -894,6 +901,12 @@ namespace QueryCompiler {
                 else std::cout << Native::Sql::toString(*tuple->values[0]) << "\n";
             };
             executeExplain(explained, analyze, db, "master", print, nullptr, nullptr);
+            return clock.finish();
+        }
+        // ALTER TABLE, whose follow-ups execute() runs
+        static const std::regex alter(R"(^\s*alter\s)", std::regex::icase);
+        if (std::regex_search(query, alter)) {
+            execute(query, db, "master", [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
             return clock.finish();
         }
         compileAndExecuteStatement(query, db, callbackFunction);
@@ -2212,6 +2225,17 @@ namespace QueryCompiler {
         return query;
     }
 
+    namespace followUps {
+        /// the follow-ups of the statement of the current thread (see AnalyzingContext::followUps)
+        struct Pending {
+            Database * db = nullptr;
+            std::vector<std::string> statements;
+            std::string materialization;
+            std::function<void()> undo, done;
+        };
+        thread_local std::optional<Pending> pending;
+    }
+
     static StatementResult executeStatement(const std::string & query, Database & db, const std::string & branch,
                                             const std::function<void(Native::Sql::SqlTuple *)> & sink,
                                             const std::function<void(const StatementResult &)> & described,
@@ -2254,6 +2278,11 @@ namespace QueryCompiler {
         if (queryTree == nullptr) {
             result.rows = queryContext.analyzingContext.changedTuples;
             result.notice = queryContext.analyzingContext.notice;
+            auto & context = queryContext.analyzingContext;
+            if (!context.followUps.empty()) {
+                followUps::pending = followUps::Pending{&db, std::move(context.followUps), std::move(context.materialization),
+                                                        std::move(context.undo), std::move(context.done)};
+            }
             return result;
         }
         latches.latchReadBranches(db, queryContext.analyzingContext.branchIds);
@@ -3373,6 +3402,27 @@ namespace QueryCompiler {
         StatementResult result = explain::parse(query, analyze, explained)
                 ? executeExplain(explained, analyze, db, branch, sink, described, transaction)
                 : executeAny(query, db, branch, sink, described, transaction);
+        if (auto pending = std::exchange(followUps::pending, std::nullopt)) {
+            // under the latch of the catalog, as the statement changed it
+            auto underCatalog = [&](const std::function<void()> & f) {
+                if (!f) return;
+                std::unique_lock<std::mutex> serial;
+                std::unique_lock<SharedLatch> catalog;
+                if (latching == Latching::Serial) serial = std::unique_lock<std::mutex>(serialLatch);
+                else catalog = std::unique_lock<SharedLatch>(pending->db->_catalogLatch);
+                f();
+            };
+            try {
+                for (auto & statement : pending->statements) execute(statement, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
+                if (settings::eagerConversion && !pending->materialization.empty()) {
+                    execute(pending->materialization, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
+                }
+            } catch (...) {
+                underCatalog(pending->undo);
+                throw;
+            }
+            underCatalog(pending->done);
+        }
         if (clock.outer) result.timing = clock.finish();
         return result;
     }

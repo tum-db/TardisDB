@@ -58,7 +58,17 @@ namespace semanticalAnalysis {
         //Check for every IU if an update is specified and set the update value to an empty string if not;
         //the new version has all columns of the table, also those the branch does not have
         std::vector<std::pair<iu_p_t,std::string>> updateIUs;
+        // the new version holds the values of the columns the branch converted (ALTER COLUMN ... TYPE), which the scan converts if needed
+        std::set<size_t> valid;
+        for (size_t column : table->getSchema(branchId)) {
+            if (table->getCI(column)->converted()) valid.insert(table->getCI(column)->valid);
+        }
         for (iu_p_t iu : _context.scanIUs[stmt->relation.alias]) {
+            if (iu->columnInformation != nullptr && valid.count(iu->columnInformation->index) > 0 &&
+                iu->columnInformation == table->getCI(iu->columnInformation->index)) {
+                updateIUs.emplace_back(iu, "true");
+                continue;
+            }
             bool shouldBeUpdated = false;
             for (auto &[column,value] : stmt->updates) {
                 shouldBeUpdated = table->findColumn(column.name, branchId) == iu->columnInformation;

@@ -673,6 +673,25 @@ void Table::dropBranchColumn(branch_id_t branch, size_t column)
     _schemas[branch] = std::move(schema);
 }
 
+void Table::replaceInSchema(branch_id_t branch, size_t replaced, size_t column)
+{
+    std::vector<size_t> schema = getSchema(branch);
+    schema.erase(std::remove(schema.begin(), schema.end(), column), schema.end());
+    auto it = std::find(schema.begin(), schema.end(), replaced);
+    if (it != schema.end()) *it = column; else schema.push_back(column);
+    _schemas[branch] = std::move(schema);
+}
+
+void Table::setConversion(size_t column, size_t replaced, size_t valid, std::string conversion, std::vector<std::pair<std::string, size_t>> columns)
+{
+    ColumnInformation & ci = *_columns[column].first;
+    ci.columnName = _columns[replaced].first->columnName;
+    ci.replaces = replaced;
+    ci.valid = valid;
+    ci.conversion = std::move(conversion);
+    ci.conversionColumns = std::move(columns);
+}
+
 void Table::addToSchema(branch_id_t branch, size_t column)
 {
     std::vector<size_t> schema = getSchema(branch);

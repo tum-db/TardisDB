@@ -130,6 +130,11 @@ static bool has_index(const Table & table, branch_id_t branch) {
 tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
     tid_t tid;
     branch_id_t branch = ctx.executionContext.branchId;
+    // the inserted values of the columns the branch converted are values of the new type
+    for (size_t column : table.getSchema(branch)) {
+        ci_p_t ci = table.getCI(column);
+        if (ci->converted() && ci->valid < tuple.values.size()) tuple.values[ci->valid] = Native::Sql::Value::castString("true", Sql::getBoolTy(false));
+    }
     Database & db = table.getDatabase();
     size_t branch_cnt = 1 + db.getLargestBranchId();
 
@@ -806,6 +811,11 @@ static bool equal_tuples(const Native::Sql::SqlTuple & a, const Native::Sql::Sql
     return true;
 }
 
+bool holds_value(const Table & table, const Native::Sql::SqlTuple & tuple, size_t column) {
+    ci_p_t ci = table.getCI(column);
+    return !ci->converted() || tuple.values[ci->valid]->equals(*Native::Sql::Value::castString("true", Sql::getBoolTy(false)));
+}
+
 void build_index(Table & table, BranchIndex & index) {
     BranchReader reader(table.getDatabase(), index.branch);
     auto & membership = table.getMembership();
@@ -814,7 +824,12 @@ void build_index(Table & table, BranchIndex & index) {
         const VersionEntry * entry = table._version_mgmt_column[tid].get();
         const void * element = reader.visible(entry);
         if (element == nullptr) continue;
-        index.add(BranchIndex::key(*load_version(tid, table, element)->values[index.column]), tid);
+        auto version = load_version(tid, table, element);
+        if (!holds_value(table, *version, index.column)) {
+            throw InvalidOperationException("column " + table.getCI(index.column)->columnName + " converts on read; UPDATE ... SET " +
+                                            table.getCI(index.column)->columnName + " = " + table.getCI(index.column)->columnName + " converts it for the index");
+        }
+        index.add(BranchIndex::key(*version->values[index.column]), tid);
     }
 }
 
@@ -852,6 +867,32 @@ size_t add_branch_column(Table & table, branch_id_t branch, const std::string & 
         }
     }
     return column;
+}
+
+size_t alter_column_type(Table & table, branch_id_t branch, size_t column, Sql::SqlType type, const std::string & conversion,
+                         std::vector<std::pair<std::string, size_t>> columns) {
+    const std::string name = table.getCI(column)->columnName;
+    // a version without the value converts on read, so the default only fills the slots in place
+    std::vector<uint8_t> zeros(getValueSize(type), 0);
+    auto placeholder = type.nullable ? Native::Sql::NullableValue::getNull(type) : Native::Sql::Value::load(zeros.data(), type);
+    const size_t converted = add_branch_column(table, branch, "\x01" + name, type, *placeholder);
+    const size_t valid = add_branch_column(table, branch, "\x01valid " + name + " " + std::to_string(converted), Sql::getBoolTy(false),
+                                           *Native::Sql::Value::castString("false", Sql::getBoolTy(false)));
+    table.dropBranchColumn(branch, valid);
+    table.setConversion(converted, column, valid, conversion, std::move(columns));
+    table.replaceInSchema(branch, column, converted);
+    return converted;
+}
+
+void drop_column_indexes(Table & table, branch_id_t branch, size_t column) {
+    auto & indexes = table._indexes;
+    indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](const std::shared_ptr<BranchIndex> & index) {
+        return index->branch == branch && index->column == column;
+    }), indexes.end());
+}
+
+void revert_column_type(Table & table, branch_id_t branch, size_t column) {
+    table.replaceInSchema(branch, column, table.getCI(column)->replaces);
 }
 
 // the identifiers of the branch and of its ancestors
@@ -917,6 +958,7 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
     };
     std::vector<Action> actions;
     std::vector<std::pair<Table *, size_t>> addedColumns; // to the schema of dst
+    std::vector<std::tuple<Table *, size_t, size_t>> replacedColumns; // in the schema of dst: a column, by the one src converted it to
     MergeResult result;
     const bool resolves = (policy == MergePolicy::KeepTarget || policy == MergePolicy::KeepSource);
     std::vector<ident_t> sourceSince, targetSince;
@@ -952,11 +994,20 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
             ci_p_t ci = table->getCI(column);
             if (std::find(targetSchema.begin(), targetSchema.end(), column) != targetSchema.end()) continue;
             if (!ci->branchLocal || db.isAncestorIdent(ci->addedUnder, db.getIdent(dst))) continue;
+            if (ci->converted() && std::find(targetSchema.begin(), targetSchema.end(), ci->replaces) != targetSchema.end()) {
+                replacedColumns.emplace_back(table, ci->replaces, column);
+                continue;
+            }
             if (table->findColumn(ci->columnName, dst) != nullptr) {
                 result.conflicts.push_back("table " + name + ": column " + ci->columnName + " was added in both branches");
                 continue;
             }
             addedColumns.emplace_back(table, column);
+        }
+
+        std::vector<ci_p_t> conversions; // the columns of the table that ALTER COLUMN ... TYPE converted
+        for (size_t column = 0; column < table->getColumnCount(); ++column) {
+            if (table->getCI(column)->converted()) conversions.push_back(table->getCI(column));
         }
 
         for (tid_t tid : candidates(*table, src, dst)) {
@@ -1020,6 +1071,36 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
                                       (base ? " (was " + Native::Sql::toString(*base->values[i]) + ")" : ""));
                     }
                 }
+                // a converted value goes with its flag, and conflicts with a change of an input of its conversion on the other side
+                for (ci_p_t cc : conversions) {
+                    if (!clean || !base) break;
+                    auto changed = [&](const Native::Sql::SqlTuple & t, size_t i) { return !base->values[i]->equals(*t.values[i]); };
+                    const bool sourcePair = changed(*s, cc->index) || changed(*s, cc->valid);
+                    const bool targetPair = changed(*d, cc->index) || changed(*d, cc->valid);
+                    bool sourceInput = false, targetInput = false;
+                    for (auto & input : cc->conversionColumns) {
+                        sourceInput = sourceInput || changed(*s, input.second);
+                        targetInput = targetInput || changed(*d, input.second);
+                    }
+                    bool fromSource = sourcePair && !targetPair, fromTarget = targetPair;
+                    if ((sourceInput && targetPair && !sourcePair) || (targetInput && sourcePair && !targetPair)) {
+                        if (!resolves) {
+                            clean = false;
+                            conflict(tid, "column " + cc->columnName + " was converted in one branch and its input changed in the other");
+                            break;
+                        }
+                        result.resolved += 1;
+                        fromSource = (policy == MergePolicy::KeepSource);
+                        fromTarget = !fromSource;
+                    }
+                    if (fromSource) {
+                        merged[cc->index] = s->values[cc->index]->clone();
+                        merged[cc->valid] = s->values[cc->valid]->clone();
+                    } else if (fromTarget) {
+                        merged[cc->index] = d->values[cc->index]->clone();
+                        merged[cc->valid] = d->values[cc->valid]->clone();
+                    }
+                }
                 if (!clean) continue;
                 auto tuple = std::make_unique<Native::Sql::SqlTuple>(std::move(merged));
                 if (equal_tuples(*tuple, *d)) {
@@ -1061,6 +1142,16 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
             }
         }
     }
+    // an index of dst on a converted column cannot take a value that converts on read
+    for (auto & action : actions) {
+        if (!action.tuple) continue;
+        for (auto & index : action.table->_indexes) {
+            if (index->branch != dst || holds_value(*action.table, *action.tuple, index->column)) continue;
+            result.conflicts.push_back("tuple " + std::to_string(action.tid) + ": the index " + index->name + " of the target cannot take a value of column " +
+                                       action.table->getCI(index->column)->columnName + " that converts on read");
+            break;
+        }
+    }
     if (!result.conflicts.empty()) {
         return result;
     }
@@ -1092,6 +1183,9 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
     }
     for (auto & [table, column] : addedColumns) {
         table->addToSchema(dst, column);
+    }
+    for (auto & [table, replaced, column] : replacedColumns) {
+        table->replaceInSchema(dst, replaced, column);
     }
     return result;
 }

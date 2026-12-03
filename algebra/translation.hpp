@@ -5,6 +5,7 @@
 
 #include "logical/operators.hpp"
 #include "physical/Operator.hpp"
+#include "physical/expressions.hpp"
 
 namespace Algebra {
 
@@ -18,6 +19,9 @@ JoinMethod & joinMethod();
 /// \returns Whether the translations of the current thread join by an index where one side is a scan
 /// of a table with a BranchIndex on the column of an equality (SET enable_indexjoin, default on)
 bool & indexJoin();
+
+/// \returns The physical expression of a logical one
+std::unique_ptr<Physical::Expressions::Expression> translateExpression(Logical::Expressions::Expression & expression);
 
 /// \note This function must only be used inside a code generation context.
 /// This means that there already has to be a valid ModuleGen available within the current context.

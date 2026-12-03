@@ -3,6 +3,7 @@
 #include <array>
 
 #include "algebra/physical/Operator.hpp"
+#include "algebra/physical/Conversion.hpp"
 #include "algebra/physical/expressions.hpp"
 #include "foundations/Database.hpp"
 #include "foundations/version_management.hpp"
@@ -43,6 +44,7 @@ private:
     std::vector<Expressions::exp_op_t> _predicates;
     std::vector<column_t> _columns;
     std::vector<Sql::value_op_t> _loaded;
+    Conversions _conversions{_table};
 };
 
 } // end namespace Physical

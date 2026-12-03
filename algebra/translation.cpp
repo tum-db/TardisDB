@@ -694,6 +694,12 @@ public:
 
 };
 
+std::unique_ptr<Physical::Expressions::Expression> translateExpression(Logical::Expressions::Expression & expression)
+{
+    ExpressionTranslator translator(expression);
+    return translator.getResult();
+}
+
 std::unique_ptr<Physical::Operator> translateToPhysicalTree(const Logical::Operator & resultOperator, QueryContext &queryContext)
 {
     TreeTranslator t(resultOperator,queryContext);

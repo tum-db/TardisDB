@@ -185,6 +185,7 @@ CREATE BRANCH b17 FROM main;
 UPDATE stock VERSION b17 SET s_quantity = s_quantity - 5 WHERE s_i_id = 42;
 CREATE INDEX ON stock (s_i_id) VERSION b17;
 ALTER TABLE customer VERSION b17 ADD COLUMN c_tier INTEGER DEFAULT 0;
+ALTER TABLE customer VERSION b17 ALTER COLUMN c_balance TYPE numeric(14,2) USING c_balance * 1.1;
 SELECT branch, sum(ol_amount) FROM order_line VERSION ALL DESCENDANTS OF main GROUP BY branch;
 SELECT * FROM DIFF(customer VERSION b17, customer VERSION main);
 MERGE BRANCH b17 INTO main ON CONFLICT KEEP SOURCE;
@@ -196,9 +197,11 @@ DROP BRANCH b17 CASCADE;
 including randomised comparisons with a reference model. Statements may be issued from several threads
 at once (one agent per branch); NOTES.md, concurrent clients, describes what excludes what. In
 `pgserver`, a transaction block (`BEGIN` ... `COMMIT`) has snapshot isolation in a private branch that
-`COMMIT` merges back and `ROLLBACK` drops. Strings cast explicitly to numbers, dates and the other
-types, and the string functions of PostgreSQL (`split_part`, `substr`, `replace`, `||`, ...) are there
-(`test/string_test.cpp`). Columns declared without `NOT NULL` take `NULL` values in
+`COMMIT` merges back and `ROLLBACK` drops. `ALTER COLUMN ... TYPE` puts a column of the new type in the
+place of the old one in the branch; versions without its value convert the old one on read, and `SET
+alter_column_type = eager` (the default) or `lazy` decides whether the statement rewrites them
+(`test/alter_type_test.cpp`). Strings cast explicitly to numbers, dates and the other types, and the string
+functions of PostgreSQL (`split_part`, `substr`, `replace`, `||`, ...) are there (`test/string_test.cpp`). Columns declared without `NOT NULL` take `NULL` values in
 every branch: `WHERE` has SQL's three-valued logic, aggregates skip `NULL`s, and `MERGE` and `DIFF`
 treat two `NULL`s as equal (`test/null_test.cpp`). Columns may be arrays of PostgreSQL (`integer[]`,
 `text[]`, ... of any number of dimensions, with their functions and operators) and of type

@@ -286,13 +286,15 @@ namespace tardisParser {
         std::string onConflict; // "", or ON CONFLICT KEEP "target" | "source"
     };
 
-    /// ALTER TABLE t [ VERSION b ] ADD [ COLUMN ] c type [ NOT NULL ] DEFAULT v, or DROP [ COLUMN ] c
+    /// ALTER TABLE t [ VERSION b ] ADD [ COLUMN ] c type [ NOT NULL ] DEFAULT v, DROP [ COLUMN ] c, or ALTER [ COLUMN ] c TYPE type [ USING e ]
     struct AlterTableStatement {
         Table relation;
         bool add = true;
         ColumnSpec column;
         std::string defaultValue;
         bool hasDefault = false;
+        bool alterType = false;  // ALTER [ COLUMN ] c [ SET DATA ] TYPE type [ USING expression ]
+        std::string conversion;  // the expression of USING, or empty
     };
 
     using BindingAttribute = std::pair<std::string, std::string>; // bindingName and attribute

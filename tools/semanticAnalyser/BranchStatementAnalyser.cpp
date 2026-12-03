@@ -3,6 +3,7 @@
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 
 #include "foundations/version_management.hpp"
+#include "sqlParser/SQLParser.hpp"
 
 namespace semanticalAnalysis {
 
@@ -48,14 +49,15 @@ namespace semanticalAnalysis {
         std::string name = stmt->indexName;
         if (name.empty()) name = stmt->relation.name + "_" + column + "_" + db._branches.at(branch)->name;
         // one of the branch's own replaces an inherited index, so that lookups probe one tree again
+        auto index = std::make_shared<BranchIndex>(name, position, branch);
+        build_index(*table, *index); // first, since it may fail
         auto &indexes = table->_indexes;
-        indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](auto &index) {
-            return index->column == position && index->branch == branch;
+        indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](auto &other) {
+            return other->column == position && other->branch == branch;
         }), indexes.end());
-        indexes.push_back(std::make_shared<BranchIndex>(name, position, branch));
-        build_index(*table, *indexes.back());
+        indexes.push_back(index);
 
-        const size_t size = table->_indexes.back()->size();
+        const size_t size = index->size();
         std::cout << "Created index " << name << " in branch " << db._branches.at(branch)->name << " ("
                   << size << " tuple" << (size != 1 ? "s" : "") << ")\n";
         _context.joinedTree = nullptr;
@@ -140,8 +142,26 @@ namespace semanticalAnalysis {
     }
 
     //
-    // ALTER TABLE t [ VERSION b ] ADD [ COLUMN ] c type [ [ NOT ] NULL ] [ DEFAULT v ], DROP [ COLUMN ] c
+    // ALTER TABLE t [ VERSION b ] ADD [ COLUMN ] c type [ [ NOT ] NULL ] [ DEFAULT v ], DROP [ COLUMN ] c, ALTER [ COLUMN ] c TYPE type [ USING e ]
     //
+
+    /// The new type of a converted column, nullable as the column was
+    static Sql::SqlType typeOf(const AlterTableStatement & stmt, bool nullable) {
+        ColumnSpec spec = stmt.column;
+        spec.nullable = nullable;
+        if ((spec.type == "numeric" || spec.type == "decimal") && spec.length == 0) { spec.length = 18; spec.precision = 6; }
+        if (spec.type == "varchar" && spec.length == 0) spec.type = "text";
+        return toColumnType(spec);
+    }
+
+    /// The conversion of ALTER COLUMN ... TYPE: CAST((USING, or the column) AS the type)
+    static std::string conversionOf(const AlterTableStatement & stmt) {
+        const ColumnSpec & spec = stmt.column;
+        std::string type = spec.type;
+        if ((type == "numeric" || type == "decimal") && spec.length == 0) type += "(18, 6)";
+        else if (spec.length > 0) type += "(" + std::to_string(spec.length) + (spec.precision > 0 ? ", " + std::to_string(spec.precision) : "") + ")";
+        return "CAST((" + (stmt.conversion.empty() ? spec.name : stmt.conversion) + ") AS " + type + ")";
+    }
 
     void AlterTableAnalyser::verify() {
         Database &db = _context.db;
@@ -152,7 +172,25 @@ namespace semanticalAnalysis {
         if (table == nullptr) throw semantic_sql_error("table '" + stmt->relation.name + "' does not exist");
         branch_id_t branch = lookupBranch(db, stmt->relation.version);
         const auto &column = stmt->column;
-        if (stmt->add) {
+        if (stmt->alterType) {
+            ci_p_t old = table->findColumn(column.name, branch);
+            if (old == nullptr) throw semantic_sql_error("column '" + column.name + "' does not exist in branch '" + stmt->relation.version + "'");
+            if (!isColumnType(column.type)) throw semantic_sql_error("type '" + column.type + "' does not exist");
+            if (column.type == "longinteger" || column.type == "char")
+                throw semantic_sql_error("columns cannot be converted to type " + column.type + " yet");
+            // the expression must analyse over the columns of the branch, in the new type
+            std::vector<std::unique_ptr<InformationUnit>> ius;
+            ExpressionAnalyser analyser([&](const std::string &, const std::string & name) -> iu_p_t {
+                ci_p_t ci = table->findColumn(name, branch);
+                if (ci == nullptr) return nullptr;
+                ius.push_back(std::make_unique<InformationUnit>());
+                ius.back()->iuType = InformationUnit::Type::ColumnRef;
+                ius.back()->columnInformation = ci;
+                ius.back()->sqlType = ci->type;
+                return ius.back().get();
+            });
+            analyser.analyse(tardisParser::SQLParser::parseExpression(conversionOf(*stmt)));
+        } else if (stmt->add) {
             if (table->findColumn(column.name, branch) != nullptr)
                 throw semantic_sql_error("column '" + column.name + "' already exists in branch '" + stmt->relation.version + "'");
             if (!isColumnType(column.type)) throw semantic_sql_error("type '" + column.type + "' does not exist");
@@ -184,7 +222,23 @@ namespace semanticalAnalysis {
         branch_id_t branch = lookupBranch(db, stmt->relation.version);
         const std::string &branchName = db._branches.at(branch)->name;
 
-        if (stmt->add) {
+        if (stmt->alterType) {
+            ci_p_t old = table->findColumn(stmt->column.name, branch);
+            const size_t replaced = old->index;
+            std::vector<std::pair<std::string, size_t>> columns;
+            for (size_t c : table->getSchema(branch)) columns.emplace_back(table->getCI(c)->columnName, c);
+            const size_t converted = alter_column_type(*table, branch, replaced, typeOf(*stmt, old->type.nullable), conversionOf(*stmt), std::move(columns));
+            // the follow-ups read every version of the branch, which converts those without a value, or write them
+            const std::string target = stmt->relation.name + " VERSION " + branchName;
+            _context.followUps.push_back("SELECT count(" + stmt->column.name + ") FROM " + target + ";");
+            _context.materialization = "UPDATE " + target + " SET " + stmt->column.name + " = " + stmt->column.name + ";";
+            _context.undo = [table, branch, converted]() { revert_column_type(*table, branch, converted); };
+            const std::string message = "Changed the type of column " + stmt->column.name + " of " + stmt->relation.name + " in branch " + branchName;
+            _context.done = [table, branch, replaced, message]() {
+                drop_column_indexes(*table, branch, replaced);
+                std::cout << message << "\n";
+            };
+        } else if (stmt->add) {
             const ColumnSpec &spec = stmt->column;
             const Sql::SqlType type = toColumnType(spec);
             auto defaultValue = stmt->hasDefault ? Native::Sql::castColumnValue(stmt->defaultValue, type) :
