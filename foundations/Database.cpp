@@ -593,7 +593,7 @@ Table::Table(Database & db) : _db(db) {
 Table::~Table()
 {
     for (auto & versionEntry : _version_mgmt_column) {
-        destroy_chain(versionEntry.get());
+        if (versionEntry != nullptr) destroy_chain(versionEntry.get()); // rows of temporary tables may have none
     }
     for (auto & versionEntry : _dangling_version_mgmt_column) {
         destroy_chain(versionEntry.get());

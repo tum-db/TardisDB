@@ -11,7 +11,7 @@
 #include "runtime/SqlTuple.hpp"
 #include "sql/SqlType.hpp"
 
-/// Tables that take each row of a query: a worker writes the columns into its row as Value::store() does (see TupleStream), collects the rows, and flush() appends them
+/// Tables that take each row of a query: a worker writes the columns into its row as Value::store() does (see TupleStream), collects the rows, and flush() appends them to temporary tables that only their branch reads, in place (no version entries)
 struct TableTarget {
     /// \returns Whether rows of the column types can be appended: nullable columns of fixed size
     static bool supports(const std::vector<Sql::SqlType> & types);

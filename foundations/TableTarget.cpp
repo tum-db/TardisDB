@@ -64,7 +64,7 @@ uint64_t TableTarget::flush()
     uint64_t count = 0;
     auto append = [&](const std::vector<uint8_t> & data) {
         const size_t n = data.size() / rowSize;
-        for (Table * table : tables) insert_raw_tuples(*table, branch, data.data(), n, rowSize, offsets);
+        for (Table * table : tables) insert_raw_tuples(*table, branch, data.data(), n, rowSize, offsets, true);
         count += n;
     };
     std::vector<uint8_t> unique;

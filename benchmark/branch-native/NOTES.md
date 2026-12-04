@@ -123,6 +123,14 @@ morsel-driven (`foundations/Parallel.*`):
   hidden units hold 12.3 GB. Results against the serial code and the former path on fixed data: equal
   up to the order of the sums (relative 3e-13). Without ORDER BY, the 6,000 rows that the script
   takes from `mnist` (LIMIT, `row_number() over ()`) depend on the order of the parallel scan.
+* **Rows of temporary tables without version entries**: the rows that `TableTarget` appends to the
+  tables of common table expressions get no `VersionEntry` (its `_version_mgmt_column` slot stays empty)
+  and no entry in the write lists. Only the statement reads these tables, in master, and the scans of
+  master read the columns in place without the entries; the chain walks (`get_latest_entry`,
+  `get_latest_entry_of_reader`, `get_latest_tuple`) read a row without an entry in place, and the
+  destructor of the table skips it. The tables are not in the catalog, so merges, branch drops and GC
+  never see them. MNIST at limit 2, 200 hidden units, 300 steps: 124 s and 12.3 GB before, 86 s and
+  5.7 GB after; a kept row takes about 56 bytes instead of 177 (3000 steps: about 27 GB instead of 84 GB).
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

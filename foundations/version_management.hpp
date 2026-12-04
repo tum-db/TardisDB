@@ -99,8 +99,9 @@ const void * get_earliest_chain_element(const VersionEntry * version_entry, Tabl
 // FIXME tuple has to exist in the master branch!
 tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx);
 tid_t insert_tuple_with_branchId(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx, branch_id_t branchId);
-/// Inserts \p count rows of \p rowSize bytes whose column c a row holds at offsets[c], as Value::store() writes them (a table without indexes and conversions)
-void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, size_t count, size_t rowSize, const std::vector<size_t> & offsets);
+/// Inserts \p count rows of \p rowSize bytes whose column c a row holds at offsets[c], as Value::store() writes them (a table without indexes and conversions); \p unversioned rows (of a temporary table that only the branch reads, in place) get no version entry and no write list entry
+void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, size_t count, size_t rowSize, const std::vector<size_t> & offsets,
+                       bool unversioned = false);
 
 void update_tuple(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx);
 void update_tuple_with_branchId(tid_t tid, branch_id_t branchId, Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx);

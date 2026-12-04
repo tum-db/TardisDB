@@ -191,13 +191,16 @@ tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & 
     return tid;
 }
 
-void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, size_t count, size_t rowSize, const std::vector<size_t> & offsets) {
+void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, size_t count, size_t rowSize, const std::vector<size_t> & offsets,
+                       bool unversioned) {
     if (count == 0) return;
     Database & db = table.getDatabase();
     const size_t branch_cnt = 1 + db.getLargestBranchId();
+    const branch_id_t creation_ts = db.getLargestBranchId();
+    const ident_t ident = db.getIdent(branch);
     const tid_t first = table._version_mgmt_column.size();
     table.ensureCapacity(first + count);
-    std::vector<std::unique_ptr<VersionEntry>> entries(count);
+    std::vector<std::unique_ptr<VersionEntry>> entries(unversioned ? 0 : count);
     for (auto & entry : entries) {
         entry = std::make_unique<VersionEntry>();
         entry->first = entry.get();
@@ -206,19 +209,21 @@ void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, 
         entry->branch_id = branch;
         entry->branch_visibility.resize(branch_cnt, false);
         entry->branch_visibility.set(branch);
-        entry->creation_ts = db.getLargestBranchId();
-        entry->ident = db.getIdent(branch);
+        entry->creation_ts = creation_ts;
+        entry->ident = ident;
     }
     {
         // as in append_tuple()
         std::lock_guard<std::mutex> lock(table._scanLatch);
-        for (auto & entry : entries) {
-            table._head_ident.push_back(entry->ident);
-#if COMPILED_LINEAGE
-            table._head_stamp.push_back(lineage_stamp(entry->branch_id, entry->creation_ts));
-#endif
-            table._version_mgmt_column.push_back(std::move(entry));
+        if (unversioned) {
+            table._version_mgmt_column.resize(first + count);
+        } else {
+            for (auto & entry : entries) table._version_mgmt_column.push_back(std::move(entry));
         }
+        table._head_ident.insert(table._head_ident.end(), count, ident);
+#if COMPILED_LINEAGE
+        table._head_stamp.insert(table._head_stamp.end(), count, lineage_stamp(branch, creation_ts));
+#endif
         for (auto & [reader, versions] : table._versionMaps) versions.insert(versions.end(), count, reader == branch ? 0 : 1);
     }
     const size_t columns = table.getColumnCount();
@@ -228,7 +233,7 @@ void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, 
         for (size_t column = 0; column < columns; ++column) {
             std::memcpy(const_cast<void *>(table.getColumn(column).back()), row + offsets[column], table.getColumn(column).getElementSize());
         }
-        record_write(table, branch, first + r);
+        if (!unversioned) record_write(table, branch, first + r);
     }
     table.publishRows();
 }
@@ -552,6 +557,7 @@ std::unique_ptr<Native::Sql::SqlTuple> get_latest_tuple(tid_t tid, Table & table
     }
 
     const auto version_entry = get_version_entry(tid, table);
+    if (version_entry == nullptr) return get_current_master(tid, table); // only the in-place version (insert_raw_tuples)
     const void * element = get_latest_chain_element(version_entry, table, ctx);
     if (element == nullptr) {
         throw std::runtime_error("no such tuple in the given branch");
@@ -576,6 +582,7 @@ const void *get_latest_entry(tid_t tid, Table & table, branch_id_t branchId, Que
     }
 
     const auto version_entry = get_version_entry(tid, table);
+    if (version_entry == nullptr) return nullptr; // only the in-place version (insert_raw_tuples)
     const void * element = get_latest_chain_element(version_entry, table, ctx);
     if (element == nullptr) {
 #if LAZY_MEMBERSHIP
@@ -609,6 +616,7 @@ const void * get_latest_entry_of_reader(tid_t tid, Table & table, branch_id_t br
 #endif
     };
     const auto version_entry = get_version_entry(tid, table);
+    if (version_entry == nullptr) return nullptr; // only the in-place version (insert_raw_tuples)
     const void * next = chain_head(version_entry);
     while (next != nullptr) {
         if (next == version_entry) {
