@@ -310,8 +310,9 @@ which are kept in `~/.tardisdb_history`. `\?` lists the backslash commands: `\q`
 (execute a file), `\d` and `\d TABLE` (tables and their columns), `\b` (branches), `\timing`, and `\store FILE` and
 `\load FILE` ([snapshots](#snapshots-store-and-load) of the whole database).
 `\ip FILE`, `\ipa FILE` and `\ipe FILE` execute a plan that `EXPLAIN VERBOSE` wrote (see [Branch-aware SQL](#branch-aware-sql)).
-`\o FILE` sends the rows (and plans) to a file, `\o` alone back to the terminal; the rows come with the column names and
-their number (`\t off`, the default); `\t on` shows only the rows. `\r FILE` appends the times of every statement to a CSV
+`\o FILE` sends the rows (and plans) to a file, `\o` alone back to the terminal. The fields of a row are separated by
+tabs (`\set fieldsep SEP` takes another separator), and the rows come with a line of the column names and their number
+(`\t off`, the default); `\t on` shows only the rows. `\r FILE` appends the times of every statement to a CSV
 file (statement, rows, compilation and execution time in seconds) until `\r` alone. `\set NAME VALUE` sets a variable, which
 `:NAME` (or `:'NAME'`, as a quoted literal) stands for in statements, and a setting of the compiler such as `enable_hashjoin`;
 `\set` alone lists them.

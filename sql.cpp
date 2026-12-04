@@ -237,7 +237,15 @@ static void recordTimes(const std::string & statement, uint64_t rows, const Quer
     file << stamp << "," << csvField(statement) << "," << rows << "," << timing.compilation() / 1000 << "," << timing.execution / 1000 << "\n";
 }
 
-/// The rows of a statement on the output (\o), with the column names and their number unless only the rows are shown (\t)
+/// \returns The separator of the fields of a row: a tab, or the variable fieldsep (\set fieldsep ,), in which \t is a tab
+static std::string fieldSeparator()
+{
+    auto found = variables.find("fieldsep");
+    if (found == variables.end() || found->second.empty()) return "\t";
+    return found->second == "\\t" ? "\t" : found->second;
+}
+
+/// The rows of a statement on the output (\o), their fields separated by tabs, with the column names and their number unless only the rows are shown (\t)
 struct RowPrinter {
     bool show = true;     // of the last run of \set repeat
     bool plan = false;    // EXPLAIN: the text of the plan
@@ -248,17 +256,25 @@ struct RowPrinter {
     {
         plan = result.tag == "EXPLAIN";
         if (!show || rowsOnly || plan || !result.returnsRows) return;
+        const std::string separator = fieldSeparator();
         std::string names;
-        for (size_t i = 0; i < result.columnNames.size(); ++i) names += (i ? ", " : "") + result.columnNames[i];
-        *output << "(" << names << ")\n" << std::string(names.size() + 2, '-') << "\n";
+        for (size_t i = 0; i < result.columnNames.size(); ++i) names += (i ? separator : "") + result.columnNames[i];
+        *output << names << "\n";
         header = true;
     }
 
     void print(Native::Sql::SqlTuple * tuple)
     {
         if (!show) return;
+        std::string line;
+        if (plan) {
+            line = Native::Sql::toString(*tuple->values[0]);
+        } else {
+            const std::string separator = fieldSeparator();
+            for (size_t i = 0; i < tuple->values.size(); ++i) line += (i ? separator : "") + Native::Sql::toString(*tuple->values[i]);
+        }
         std::lock_guard<std::mutex> lock(mutex);
-        *output << (plan ? Native::Sql::toString(*tuple->values[0]) : Native::Sql::toString(*tuple)) << "\n";
+        *output << line << "\n";
     }
 
     void finish(const QueryCompiler::StatementResult & result)
@@ -430,6 +446,7 @@ static void printHelp()
               << "  \\timing   Toggle timing display (compilation and execution)\n"
               << "  \\o FILE   Send query results to FILE; \\o alone back to the terminal\n"
               << "  \\t [on|off]  Rows only (no header, no row count); off by default\n"
+              << "  \\set fieldsep SEP  Separate the fields of rows by SEP instead of a tab\n"
               << "  \\r FILE   Record the times of every statement in FILE (CSV); \\r alone stops\n"
               << "  \\set NAME VALUE  Set a variable, which :NAME (or :'NAME', quoted) in statements stands for; \\set alone lists them\n"
               << "  \\set repeat N        Run each query N times (and show the rows of the last run)\n"
