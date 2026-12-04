@@ -429,18 +429,20 @@ public:
     bool tryIndexJoin(Logical::Join & op, physical_operator_op_t & leftChild, physical_operator_op_t & rightChild,
                       std::vector<std::pair<physical_expression_op_t, physical_expression_op_t>> & joinPairs)
     {
+        const bool forced = op._method == Logical::Join::Method::Index; // the right side, by the index named
         for (const bool rightIndexed : {true, false}) {
+            if (forced && !rightIndexed) continue;
             const Logical::TableScan * scan = scanOf(rightIndexed ? op.getRightChild() : op.getLeftChild());
             const Logical::TableScan * probeScan = scanOf(rightIndexed ? op.getLeftChild() : op.getRightChild());
             physical_operator_op_t & indexed = rightIndexed ? rightChild : leftChild;
             if (scan == nullptr || Physical::IndexJoin::indexedScan(*indexed) == nullptr) continue;
-            if (probeScan != nullptr && probeScan->getTable().size() * indexJoinRatio > scan->getTable().size()) continue;
+            if (!forced && probeScan != nullptr && probeScan->getTable().size() * indexJoinRatio > scan->getTable().size()) continue;
             for (size_t i = 0; i < op._joinExprVec.size(); ++i) {
                 auto & cmp = static_cast<Logical::Expressions::Comparison &>(*op._joinExprVec[i]);
                 auto * column = dynamic_cast<Logical::Expressions::Identifier *>(rightIndexed ? &cmp.getRightChild() : &cmp.getLeftChild());
                 if (column == nullptr || column->_iu->columnInformation == nullptr) continue;
                 const BranchIndex * index = scan->getTable().getIndex(column->_iu->columnInformation->index, scan->getBranchId());
-                if (index == nullptr) continue;
+                if (index == nullptr || (forced && index->name != op._index)) continue;
                 // the pairs as (probe side, indexed side)
                 Physical::IndexJoin::join_pair_vec_t pairs;
                 for (auto & pair : joinPairs) {
@@ -508,6 +510,18 @@ public:
         }
 
         switch (op._method) {
+            case Logical::Join::Method::BuildLeft:
+                _translated.push(std::make_unique<Physical::HashJoin>(op, std::move(leftChild), std::move(rightChild), std::move(joinPairs), _queryContext));
+                break;
+            case Logical::Join::Method::Merge:
+                if (!Physical::MergeJoin::canJoin(joinPairs)) throw std::runtime_error("the keys of the merge join have no order");
+                _translated.push(std::make_unique<Physical::MergeJoin>(op, std::move(leftChild), std::move(rightChild), std::move(joinPairs), _queryContext));
+                break;
+            case Logical::Join::Method::Index:
+                if (!tryIndexJoin(op, leftChild, rightChild, joinPairs)) {
+                    throw std::runtime_error("index " + op._index + " does not join the right side on a column of the join condition");
+                }
+                break;
             case Logical::Join::Method::Hash: {
                 if (joinMethod() == JoinMethod::Merge && Physical::MergeJoin::canJoin(joinPairs)) {
                     _translated.push(std::make_unique<Physical::MergeJoin>(op, std::move(leftChild), std::move(rightChild),

@@ -146,6 +146,24 @@ morsel-driven (`foundations/Parallel.*`):
   forks, merges and drops, stored and loaded between them; versions counted; cut and other files refused),
   with eager and lazy membership and with compiled lineage. A short string in place (`Text(len, bytes)`)
   now has its unused bytes zeroed, which `Text::equals` compares.
+* **Plans read back from JSON** (`EXPLAIN VERBOSE`, `QueryCompiler::executePlan`, `tools/queryCompiler/JsonPlan.cpp`;
+  `\ip`, `\ipa`, `\ipe` of `sql`): `VERBOSE` names every value of a plan (columns by the alias of their scan, computed
+  values `x1`, `x2`, ..., the null-extended columns of an outer join and the keys of an aggregation by the names of their
+  inputs), lists the outputs of each operator (what its parent takes, `Algebra::Logical::computeExpected`), prints
+  expressions as SQL that the expression analyser reads back (constants as casts, the functions of arrays and strings by
+  their names, subscripts, `ANY`, the operators of linear algebra), the key of an index scan in hexadecimal digits, the
+  type of a join and the buffer of a hash join, and wraps the plan in `Sort` and `Limit` when the statement sorts or limits
+  the rows of its query. `executePlan` parses the JSON (a parser of its own, no library), builds the logical operators
+  bottom-up with the names of each operator's outputs as the scope of its parent (expressions through
+  `SQLParser::parseExpression` and `ExpressionAnalyser`, types of aggregates and window functions as the analysers give
+  them), latches the scanned tables, and compiles the plan as a query; joins keep their method and build side
+  (`Join::Method::BuildLeft`, `Merge`, `Index`, which the translation takes as they are). The rows are those of the query
+  (`test/json_plan_test.cpp`: scans, index scans, filters, maps over strings, arrays and linear algebra, hash, merge, index,
+  outer and self joins, aggregations with `HAVING`, window functions with frames, `ORDER BY` with hidden keys, `LIMIT`,
+  `OFFSET`, branches), and `\ipe` shows the same operators. Plans of several queries and of writes are refused.
+* **Output control of `sql`**: `\o FILE`, `\t [on|off]`, `\r FILE`, `\set NAME VALUE` with `:NAME` and `:'NAME'` in
+  statements. Statements of the shell run through `QueryCompiler::execute` (which gives the column names and the number of
+  rows), except `SET`, which `compileAndExecute` handles.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -96,8 +98,6 @@ static std::vector<std::string> splitStatements(const std::string & text)
 static size_t repeatRuns = 1;
 static std::string recordFile, recordFields;
 
-static void discardTuple(Native::Sql::SqlTuple *) { }
-
 /// \returns Whether the statement is a query (which \set repeat runs several times)
 static bool isQuery(const std::string & statement)
 {
@@ -170,17 +170,153 @@ static void appendRecord(const std::vector<QueryCompiler::Timing> & runs)
     file << line.str();
 }
 
+/// \o: where the rows go (a file, or the terminal); \t: the column names and the number of rows with the rows (the default), or only the rows; \r: the file of the times of every statement
+static std::ofstream outputFile;
+static std::ostream * output = &std::cout;
+static bool rowsOnly = false;
+static std::string timesFile;
+
+/// \set NAME VALUE: the variables, which :NAME (and :'NAME', quoted) in a statement stand for
+static std::map<std::string, std::string> variables;
+
+/// \returns The statement with the variables in place of :NAME and :'NAME' outside string literals (not of ::type)
+static std::string interpolate(const std::string & statement)
+{
+    if (variables.empty()) return statement;
+    std::string out;
+    bool inString = false;
+    for (size_t i = 0; i < statement.size(); ++i) {
+        const char c = statement[i];
+        if (c == '\'') inString = !inString;
+        if (inString || c != ':' || (i > 0 && statement[i - 1] == ':') || (i + 1 < statement.size() && statement[i + 1] == ':')) {
+            out += c;
+            continue;
+        }
+        const bool quoted = i + 1 < statement.size() && statement[i + 1] == '\'';
+        size_t start = i + (quoted ? 2 : 1), end = start;
+        while (end < statement.size() && (std::isalnum(static_cast<unsigned char>(statement[end])) || statement[end] == '_')) ++end;
+        auto variable = variables.find(statement.substr(start, end - start));
+        if (end == start || variable == variables.end() || (quoted && (end >= statement.size() || statement[end] != '\''))) {
+            out += c;
+            continue;
+        }
+        if (quoted) {
+            out += '\'';
+            for (char v : variable->second) out += (v == '\'') ? std::string("''") : std::string(1, v);
+            out += '\'';
+            ++end;
+        } else {
+            out += variable->second;
+        }
+        i = end - 1;
+    }
+    return out;
+}
+
+/// \returns The text as a field of a CSV file
+static std::string csvField(const std::string & text)
+{
+    std::string out = "\"";
+    for (char c : text) out += (c == '"') ? std::string("\"\"") : std::string(1, c);
+    return out + "\"";
+}
+
+/// Appends the times of a statement to the file of \r
+static void recordTimes(const std::string & statement, uint64_t rows, const QueryCompiler::Timing & timing)
+{
+    const bool exists = std::filesystem::exists(timesFile);
+    std::ofstream file(timesFile, std::ios::app);
+    if (!file) {
+        std::cerr << "Could not open file: " << timesFile << std::endl;
+        return;
+    }
+    if (!exists) file << "timestamp,statement,rows,compilation_time,execution_time\n";
+    const std::time_t now = std::time(nullptr);
+    char stamp[64];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d %H:%M:%S", std::localtime(&now));
+    file << stamp << "," << csvField(statement) << "," << rows << "," << timing.compilation() / 1000 << "," << timing.execution / 1000 << "\n";
+}
+
+/// The rows of a statement on the output (\o), with the column names and their number unless only the rows are shown (\t)
+struct RowPrinter {
+    bool show = true;     // of the last run of \set repeat
+    bool plan = false;    // EXPLAIN: the text of the plan
+    bool header = false;  // the column names were shown
+    std::mutex mutex;
+
+    void describe(const QueryCompiler::StatementResult & result)
+    {
+        plan = result.tag == "EXPLAIN";
+        if (!show || rowsOnly || plan || !result.returnsRows) return;
+        std::string names;
+        for (size_t i = 0; i < result.columnNames.size(); ++i) names += (i ? ", " : "") + result.columnNames[i];
+        *output << "(" << names << ")\n" << std::string(names.size() + 2, '-') << "\n";
+        header = true;
+    }
+
+    void print(Native::Sql::SqlTuple * tuple)
+    {
+        if (!show) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        *output << (plan ? Native::Sql::toString(*tuple->values[0]) : Native::Sql::toString(*tuple)) << "\n";
+    }
+
+    void finish(const QueryCompiler::StatementResult & result)
+    {
+        if (header) *output << "(" << result.rows << (result.rows == 1 ? " row)" : " rows)") << "\n";
+        output->flush();
+    }
+};
+
+static void printTiming(const std::optional<QueryCompiler::Timing> & timing, std::chrono::steady_clock::time_point start)
+{
+    auto end = std::chrono::steady_clock::now();
+    const double total = std::chrono::duration<double, std::milli>(end - start).count();
+    char line[256];
+    if (timing) {
+        // compilation: parsing, analysis, translation into LLVM IR and LLVM; execution: the rest
+        std::snprintf(line, sizeof(line), "Time: %.3f ms (compilation %.3f ms: parsing %.3f, analysis %.3f, translation %.3f, "
+                      "LLVM %.3f; execution %.3f ms)", total, timing->compilation(), timing->parsing, timing->analysis,
+                      timing->translation, timing->llvm, timing->execution);
+    } else {
+        std::snprintf(line, sizeof(line), "Time: %.3f ms", total);
+    }
+    std::cout << line << std::endl;
+}
+
+/// \returns Whether the statement is SET, which compileAndExecute() handles
+static bool isSet(const std::string & statement)
+{
+    size_t first = statement.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos || statement.size() < first + 4) return false;
+    std::string head = statement.substr(first, 4);
+    std::transform(head.begin(), head.end(), head.begin(), ::tolower);
+    return head == "set " || head == "set\t" || head == "set\n";
+}
+
 static void handleQuery(Database & db, const std::string & text, bool showTiming)
 {
-    for (auto & statement : splitStatements(text)) {
+    for (auto & spelled : splitStatements(text)) {
+        const std::string statement = interpolate(spelled);
         auto start = std::chrono::steady_clock::now();
         std::optional<QueryCompiler::Timing> timing;
         // the runs of \set repeat print the rows of the last one
         const size_t runs = isQuery(statement) ? repeatRuns : 1;
         std::vector<QueryCompiler::Timing> timings;
+        uint64_t rows = 0;
         try {
             for (size_t r = 0; r < runs; ++r) {
-                timing = QueryCompiler::compileAndExecute(statement, db, r + 1 < runs ? reinterpret_cast<void *>(&discardTuple) : nullptr);
+                if (isSet(statement)) {
+                    timing = QueryCompiler::compileAndExecute(statement, db, nullptr);
+                } else {
+                    RowPrinter printer;
+                    printer.show = r + 1 == runs;
+                    auto result = QueryCompiler::execute(statement, db, "master", [&](Native::Sql::SqlTuple * tuple) { printer.print(tuple); },
+                                                         [&](const QueryCompiler::StatementResult & described) { printer.describe(described); });
+                    printer.finish(result);
+                    timing = result.timing;
+                    rows = result.rows;
+                }
                 timings.push_back(*timing);
             }
         } catch (const std::exception & e) {
@@ -191,21 +327,42 @@ static void handleQuery(Database & db, const std::string & text, bool showTiming
             recordFile.clear();
             recordFields.clear();
         }
-        if (showTiming) {
-            auto end = std::chrono::steady_clock::now();
-            const double total = std::chrono::duration<double, std::milli>(end - start).count();
-            char line[256];
-            if (timing) {
-                // compilation: parsing, analysis, translation into LLVM IR and LLVM; execution: the rest
-                std::snprintf(line, sizeof(line), "Time: %.3f ms (compilation %.3f ms: parsing %.3f, analysis %.3f, translation %.3f, "
-                              "LLVM %.3f; execution %.3f ms)", total, timing->compilation(), timing->parsing, timing->analysis,
-                              timing->translation, timing->llvm, timing->execution);
-            } else {
-                std::snprintf(line, sizeof(line), "Time: %.3f ms", total);
-            }
-            std::cout << line << std::endl;
-        }
+        if (!timesFile.empty() && timings.size() == runs) recordTimes(statement, rows, timings.back());
+        if (showTiming) printTiming(timing, start);
     }
+}
+
+/// \ip, \ipa, \ipe: the plan in the JSON file runs as it is; its rows are shown, or its number of rows and times, or the plan as it ran with the rows of each operator
+static void executePlanFile(Database & db, const std::string & filename, const std::string & mode, bool showTiming)
+{
+    std::ifstream file(filename, std::ios::binary);
+    if (!file) {
+        std::cerr << "Could not open file: " << filename << std::endl;
+        return;
+    }
+    std::stringstream json;
+    json << file.rdbuf();
+    auto start = std::chrono::steady_clock::now();
+    std::optional<QueryCompiler::Timing> timing;
+    try {
+        RowPrinter printer;
+        printer.show = mode != "a";
+        auto result = QueryCompiler::executePlan(json.str(), db, [&](Native::Sql::SqlTuple * tuple) { printer.print(tuple); },
+                                                 [&](const QueryCompiler::StatementResult & described) { printer.describe(described); }, mode == "e");
+        printer.finish(result);
+        timing = result.timing;
+        if (mode == "a") {
+            char line[256];
+            std::snprintf(line, sizeof(line), "%llu %s; compilation %.3f ms (parsing %.3f, analysis %.3f, translation %.3f, LLVM %.3f), execution %.3f ms",
+                          static_cast<unsigned long long>(result.rows), result.rows == 1 ? "row" : "rows", timing->compilation(), timing->parsing,
+                          timing->analysis, timing->translation, timing->llvm, timing->execution);
+            *output << line << std::endl;
+        }
+        if (!timesFile.empty()) recordTimes("\\ip" + mode + " " + filename, result.rows, *timing);
+    } catch (const std::exception & e) {
+        std::cerr << "Error: " << e.what() << std::endl;
+    }
+    if (showTiming) printTiming(timing, start);
 }
 
 static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & command, bool & showTiming);
@@ -225,7 +382,7 @@ static bool executeFile(std::unique_ptr<Database> & db, const std::string & file
         if (!inString && trim(text).empty() && (trimmed == "quit" || trimmed == "exit")) {
             return true;
         }
-        if (!inString && trimmed.compare(0, 2, "\\i") == 0) {
+        if (!inString && (trimmed == "\\i" || trimmed.compare(0, 3, "\\i ") == 0)) {
             // run what precedes the inclusion, then the included file relative to this one
             handleQuery(*db, text, showTiming);
             text.clear();
@@ -262,14 +419,24 @@ static void printHelp()
               << "  \\q        Quit (also: quit, Ctrl-D)\n"
               << "  \\?        Show this help\n"
               << "  \\i FILE   Execute SQL from file\n"
+              << "  \\ip FILE  Execute the JSON plan in FILE (EXPLAIN (VERBOSE, FORMAT JSON) output)\n"
+              << "  \\ipa FILE Run the JSON plan and report its rows and times\n"
+              << "  \\ipe FILE EXPLAIN ANALYZE of the JSON plan\n"
               << "  \\d        List tables\n"
               << "  \\d TABLE  Describe table\n"
               << "  \\b        List branches\n"
               << "  \\store FILE  Store the database with its branches, versions and indexes in FILE\n"
               << "  \\load FILE   Replace the database by the one stored in FILE (also: sql FILE)\n"
               << "  \\timing   Toggle timing display (compilation and execution)\n"
+              << "  \\o FILE   Send query results to FILE; \\o alone back to the terminal\n"
+              << "  \\t [on|off]  Rows only (no header, no row count); off by default\n"
+              << "  \\r FILE   Record the times of every statement in FILE (CSV); \\r alone stops\n"
+              << "  \\set NAME VALUE  Set a variable, which :NAME (or :'NAME', quoted) in statements stands for; \\set alone lists them\n"
               << "  \\set repeat N        Run each query N times (and show the rows of the last run)\n"
-              << "  \\record FILE FIELDS  Append the times of the next statement to the CSV file, after the fields\n";
+              << "  \\record FILE FIELDS  Append the times of the next statement to the CSV file, after the fields\n"
+              << "EXPLAIN [ANALYZE] [VERBOSE] query  The plan as JSON (ANALYZE also runs the query and reports the rows of each operator\n"
+              << "            and its times; VERBOSE adds the outputs of each operator, aggregates and window functions with their names,\n"
+              << "            the buffers of hash joins, and ORDER BY and LIMIT, so that \\ip executes the plan)\n";
 }
 
 static void listTables(Database & db)
@@ -330,7 +497,34 @@ static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & 
         return true;
     } else if (command == "\\?") {
         printHelp();
-    } else if (command.compare(0, 2, "\\i") == 0) {
+    } else if (command.compare(0, 4, "\\ipa") == 0 || command.compare(0, 4, "\\ipe") == 0 || command.compare(0, 3, "\\ip") == 0) {
+        const std::string mode = (command.size() > 3 && (command[3] == 'a' || command[3] == 'e')) ? command.substr(3, 1) : "";
+        const std::string filename = trim(command.substr(3 + mode.size()));
+        if (filename.empty()) {
+            std::cerr << "Usage: \\ip" << mode << " FILE" << std::endl;
+        } else {
+            executePlanFile(*db, filename, mode, showTiming);
+        }
+    } else if (command == "\\o" || command.compare(0, 3, "\\o ") == 0) {
+        const std::string filename = trim(command.substr(2));
+        output = &std::cout;
+        if (outputFile.is_open()) outputFile.close();
+        if (!filename.empty()) {
+            outputFile.open(filename, std::ios::trunc);
+            if (outputFile) output = &outputFile;
+            else std::cerr << "Could not open file: " << filename << std::endl;
+        }
+    } else if (command == "\\t" || command.compare(0, 3, "\\t ") == 0) {
+        const std::string value = trim(command.substr(2));
+        if (value.empty()) rowsOnly = !rowsOnly;
+        else if (value == "on") rowsOnly = true;
+        else if (value == "off") rowsOnly = false;
+        else std::cerr << "Usage: \\t [on|off]" << std::endl;
+        std::cout << "Tuples only is " << (rowsOnly ? "on" : "off") << "." << std::endl;
+    } else if (command == "\\r" || command.compare(0, 3, "\\r ") == 0) {
+        timesFile = trim(command.substr(2));
+        if (!timesFile.empty()) std::cout << "Recording the times of the statements in " << timesFile << "." << std::endl;
+    } else if (command == "\\i" || command.compare(0, 3, "\\i ") == 0) {
         std::string filename = trim(command.substr(2));
         if (filename.empty()) {
             std::cerr << "Usage: \\i FILE" << std::endl;
@@ -361,14 +555,30 @@ static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & 
         } catch (const std::exception & e) {
             std::cerr << "Error: " << e.what() << std::endl;
         }
+    } else if (command == "\\set") {
+        for (auto & [name, value] : variables) std::cout << name << " = '" << value << "'" << std::endl;
     } else if (command.compare(0, 5, "\\set ") == 0) {
         std::istringstream in(command.substr(5));
         std::string name, value;
-        in >> name >> value;
-        if (name == "repeat" && !value.empty() && std::all_of(value.begin(), value.end(), ::isdigit) && std::stoul(value) > 0) {
-            repeatRuns = std::stoul(value);
+        in >> name;
+        std::getline(in, value);
+        value = trim(value);
+        if (name.empty() || !std::all_of(name.begin(), name.end(), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; })) {
+            std::cerr << "Usage: \\set NAME VALUE" << std::endl;
+        } else if (name == "repeat") {
+            if (!value.empty() && std::all_of(value.begin(), value.end(), ::isdigit) && std::stoul(value) > 0) {
+                repeatRuns = std::stoul(value);
+            } else {
+                std::cerr << "Usage: \\set repeat N (N > 0)" << std::endl;
+            }
         } else {
-            std::cerr << "Usage: \\set repeat N (N > 0)" << std::endl;
+            try {
+                // also a setting of the compiler (enable_hashjoin, alter_column_type, ...)
+                QueryCompiler::setSetting(name, value);
+                variables[name] = value;
+            } catch (const std::exception & e) {
+                std::cerr << "Error: " << e.what() << std::endl;
+            }
         }
     } else if (command.compare(0, 8, "\\record ") == 0) {
         std::istringstream in(command.substr(8));

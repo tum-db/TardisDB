@@ -117,8 +117,8 @@ namespace QueryCompiler {
     /// ROLLBACK
     void rollbackTransaction(Database & db, const Transaction & transaction);
 
-    /// EXPLAIN [ ANALYZE ] [ ( option , ... ) ] statement, with the options ANALYZE [ boolean ] and FORMAT
-    /// JSON: one row with one column "QUERY PLAN" (text), the plan in JSON as PostgreSQL's FORMAT JSON
+    /// EXPLAIN [ ANALYZE ] [ VERBOSE ] [ ( option , ... ) ] statement, with the options ANALYZE and VERBOSE [ boolean ] and FORMAT
+    /// JSON (VERBOSE: the outputs of every operator, named, which executePlan() reads back): one row with one column "QUERY PLAN" (text), the plan in JSON as PostgreSQL's FORMAT JSON
     /// shapes it: the tree of physical operators ("Node Type", the relation and branches, conditions and
     /// output columns), "Planning Time" (parsing and analysis), "Translation Time" and, with ANALYZE, which
     /// executes the statement (and its writes), "Actual Rows" per operator, "Compilation Time" and
@@ -135,6 +135,10 @@ namespace QueryCompiler {
                             const std::function<void(Native::Sql::SqlTuple *)> & sink,
                             const std::function<void(const StatementResult &)> & described = nullptr,
                             const Transaction * transaction = nullptr);
+
+    /// Executes the plan of a query that EXPLAIN (VERBOSE, FORMAT JSON) wrote, as it is (\ip of the sql shell): its rows go to \p sink; with \p explain, \p sink receives one row instead, the plan as it ran, as EXPLAIN ANALYZE VERBOSE shows it
+    StatementResult executePlan(const std::string & json, Database & db, const std::function<void(Native::Sql::SqlTuple *)> & sink,
+                                const std::function<void(const StatementResult &)> & described = nullptr, bool explain = false);
 
 }
 

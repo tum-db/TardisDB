@@ -5,6 +5,7 @@
 #include "queryCompiler/queryCompiler.hpp"
 #include "queryCompiler/TableFunctions.hpp"
 #include "queryCompiler/Derivation.hpp"
+#include "queryCompiler/JsonPlan.hpp"
 #include "semanticAnalyser/CopyFormat.hpp"
 #include "foundations/TableTarget.hpp"
 
@@ -370,10 +371,12 @@ namespace QueryCompiler {
         std::string query;
         Node root;
         std::vector<std::unique_ptr<uint64_t>> counters; // addresses that the generated code embeds
+        std::vector<std::string> outputs; // VERBOSE: the names of the columns of its result
     };
 
     struct State {
         bool analyze = false;
+        bool verbose = false; // the outputs of every operator, named so that a plan can be read back (QueryCompiler::executePlan)
         std::vector<Plan> plans;
     };
 
@@ -383,6 +386,16 @@ namespace QueryCompiler {
     /// more than one table, columns are qualified by their table
     thread_local std::unordered_map<uint32_t, std::string> scanTables;
     thread_local bool qualify = false;
+
+    /// VERBOSE: the names of the values of the plan being described (columns by the alias of their scan, computed values x1, x2, ...), the names columns take, and the alias of each scan
+    thread_local std::unordered_map<iu_p_t, std::string> names;
+    thread_local std::set<std::string> taken;
+    thread_local size_t computed = 0;
+    thread_local std::unordered_map<const void *, std::string> aliases;
+    /// VERBOSE: the names of the result columns of the query being compiled, for its Result
+    thread_local std::vector<std::string> resultColumns;
+
+    bool verbose() { return active != nullptr && active->verbose; }
 
     std::string quote(const std::string & s) {
         std::string out = "\"";
@@ -429,6 +442,18 @@ namespace QueryCompiler {
     }
 
     std::string iuName(iu_p_t iu) {
+        if (verbose() && iu != nullptr) {
+            auto found = names.find(iu);
+            if (found != names.end()) return found->second;
+            std::string name;
+            if (iu->iuType == InformationUnit::Type::ColumnRef && iu->columnInformation != nullptr) {
+                auto table = scanTables.find(iu->scanUID);
+                name = (qualify && table != scanTables.end() ? table->second + "." : "") + iu->columnInformation->columnName;
+            } else {
+                do name = "x" + std::to_string(++computed); while (taken.count(name) > 0);
+            }
+            return names[iu] = name;
+        }
         if (iu != nullptr && iu->iuType == InformationUnit::Type::ColumnRef && iu->columnInformation != nullptr) {
             auto table = scanTables.find(iu->scanUID);
             if (qualify && table != scanTables.end()) return table->second + "." + iu->columnInformation->columnName;
@@ -487,6 +512,197 @@ namespace QueryCompiler {
         return "?";
     }
 
+    /// \returns The name of the type as a cast takes it
+    std::string sqlType(Sql::SqlType type) {
+        using ID = Sql::SqlType::TypeID;
+        switch (type.typeID) {
+            case ID::BoolID: return "boolean";
+            case ID::IntegerID: return "integer";
+            case ID::LongIntegerID: return "bigint";
+            case ID::NumericID: return "numeric(" + std::to_string(type.numericLayout.length) + "," + std::to_string(type.numericLayout.precision) + ")";
+            case ID::DateID: return "date";
+            case ID::TimestampID: return "timestamp";
+            case ID::TextID: return "text";
+            case ID::VarcharID: return "varchar(" + std::to_string(type.length) + ")";
+            case ID::CharID: return "char(" + std::to_string(type.length) + ")";
+            case ID::DoubleID: return "double precision";
+            case ID::ArrayID: return sqlType(Sql::getElementTy(type)) + "[]";
+            default: return "text";
+        }
+    }
+
+    /// \returns The string as a literal of SQL
+    std::string literal(const std::string & value) {
+        std::string out = "'";
+        for (char c : value) out += (c == '\'') ? std::string("''") : std::string(1, c);
+        return out + "'";
+    }
+
+    /// \returns The expression in SQL that the analyser reads back as it (VERBOSE): constants with their types, functions of arrays and strings by their names
+    std::string sqlExpression(const LE::Expression & e) {
+        using F = Native::Sql::Arrays::Function;
+        auto binary = [](const LE::BinaryOperator & b, const char * op) {
+            return "(" + sqlExpression(b.getLeftChild()) + " " + op + " " + sqlExpression(b.getRightChild()) + ")";
+        };
+        if (auto * c = dynamic_cast<const LE::Comparison *>(&e)) {
+            static const char * ops[] = {"<", "<=", "=", ">=", ">"};
+            return binary(*c, ops[static_cast<int>(c->_mode)]);
+        }
+        if (auto * b = dynamic_cast<const LE::And *>(&e)) return binary(*b, "AND");
+        if (auto * b = dynamic_cast<const LE::Or *>(&e)) return binary(*b, "OR");
+        if (auto * b = dynamic_cast<const LE::Addition *>(&e)) return binary(*b, "+");
+        if (auto * b = dynamic_cast<const LE::Subtraction *>(&e)) return binary(*b, "-");
+        if (auto * b = dynamic_cast<const LE::Multiplication *>(&e)) return binary(*b, "*");
+        if (auto * b = dynamic_cast<const LE::Division *>(&e)) return binary(*b, "/");
+        if (auto * n = dynamic_cast<const LE::Not *>(&e)) return "(NOT " + sqlExpression(n->getChild()) + ")";
+        if (auto * n = dynamic_cast<const LE::IsNull *>(&e)) return "(" + sqlExpression(n->getChild()) + (n->_negated ? " IS NOT NULL)" : " IS NULL)");
+        if (auto * c = dynamic_cast<const LE::Cast *>(&e)) return "CAST(" + sqlExpression(c->getChild()) + " AS " + sqlType(c->_destType) + ")";
+        if (auto * i = dynamic_cast<const LE::Identifier *>(&e)) return iuName(i->_iu);
+        if (auto * c = dynamic_cast<const LE::Constant *>(&e)) {
+            return "CAST(" + (c->_value == Native::Sql::nullLiteral ? std::string("NULL") : literal(c->_value)) + " AS " + sqlType(c->_type) + ")";
+        }
+        if (dynamic_cast<const LE::NullConstant *>(&e)) return "NULL";
+        if (dynamic_cast<const LE::Random *>(&e)) return "random()";
+        auto call = [](const std::string & name, const std::vector<LE::exp_op_t> & arguments, size_t count) {
+            std::string out = name + "(";
+            for (size_t i = 0; i < count; ++i) out += (i ? ", " : "") + sqlExpression(*arguments[i]);
+            return out + ")";
+        };
+        if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) return call("coalesce", c->_arguments, c->_arguments.size());
+        auto * f = dynamic_cast<const LE::ArrayFunction *>(&e);
+        if (f == nullptr) throw std::runtime_error("EXPLAIN VERBOSE cannot print an expression");
+        const auto & a = f->_arguments;
+        auto code = [&](size_t i) { return std::stoi(dynamic_cast<const LE::Constant &>(*a.at(i))._value); };
+        auto all = [&](const std::string & name) { return call(name, a, a.size()); };
+        auto infix = [&](const char * op) { return "(" + sqlExpression(*a[0]) + " " + op + " " + sqlExpression(*a[1]) + ")"; };
+        // an array to subscript: a name, or an expression in parentheses
+        auto subscripted = [&]() { return dynamic_cast<const LE::Identifier *>(a[0].get()) ? sqlExpression(*a[0]) : "(" + sqlExpression(*a[0]) + ")"; };
+        auto bound = [&](size_t i, int32_t omitted) {
+            auto * c = dynamic_cast<const LE::Constant *>(a[i].get());
+            return (c != nullptr && c->_value == std::to_string(omitted)) ? std::string() : sqlExpression(*a[i]);
+        };
+        switch (f->_function) {
+            case F::Construct: {
+                std::string out = "ARRAY[";
+                for (size_t i = 0; i < a.size(); ++i) out += (i ? ", " : "") + sqlExpression(*a[i]);
+                return out + "]";
+            }
+            case F::Subscript: {
+                std::string out = subscripted();
+                for (size_t i = 1; i < a.size(); ++i) out += "[" + sqlExpression(*a[i]) + "]";
+                return out;
+            }
+            case F::Slice: {
+                std::string out = subscripted();
+                for (size_t i = 1; i + 1 < a.size(); i += 2) out += "[" + bound(i, INT32_MIN) + ":" + bound(i + 1, INT32_MAX) + "]";
+                return out;
+            }
+            case F::Append: return all("array_append");
+            case F::Prepend: return all("array_prepend");
+            case F::Cat: return all("array_cat");
+            case F::Length: return all("array_length");
+            case F::Lower: return all("array_lower");
+            case F::Upper: return all("array_upper");
+            case F::Ndims: return all("array_ndims");
+            case F::Dims: return all("array_dims");
+            case F::Cardinality: return all("cardinality");
+            case F::Position: return all("array_position");
+            case F::Positions: return all("array_positions");
+            case F::Remove: return all("array_remove");
+            case F::Replace: return all("array_replace");
+            case F::Fill: return all("array_fill");
+            case F::ToString: return all("array_to_string");
+            case F::FromString: return all("string_to_array");
+            case F::Trim: return all("trim_array");
+            case F::Contains: return infix("@>");
+            case F::ContainedBy: return infix("<@");
+            case F::Overlaps: return infix("&&");
+            case F::AnyCompare: case F::AllCompare: {
+                static const char * ops[] = {"<", "<=", "=", ">=", ">", "<>"};
+                return "(" + sqlExpression(*a[0]) + " " + ops[code(2)] + (f->_function == F::AnyCompare ? " ANY (" : " ALL (") + sqlExpression(*a[1]) + "))";
+            }
+            case F::Equals: return infix("=");
+            case F::Elementwise: {
+                static const char * ops[] = {"+", "-", "*", "/", "^"};
+                return infix(ops[code(2)]);
+            }
+            case F::MatrixProduct: return infix("**");
+            case F::Kronecker: return all("kroneckerproduct");
+            case F::Transpose: return all("transpose");
+            case F::Map: {
+                static const char * maps[] = {"abs", "sig", "relu", "relup", "tanh", "exp", "ln", "log", "sqrt", "sin", "cos"};
+                return call(maps[code(1)], a, 1);
+            }
+            case F::Softmax: return all("softmax");
+            case F::SoftmaxCce: return all("softmaxcce");
+            case F::SoftmaxCceP: return all("softmaxccep");
+            case F::HighestPosition: return all("highestposition");
+            case F::Unbroadcast: return all("unbroadcast");
+            case F::SplitPart: return all("split_part");
+            case F::TextUpper: return all("upper");
+            case F::TextLower: return all("lower");
+            case F::CharLength: return all("length");
+            case F::Substring: return all("substr");
+            case F::Strpos: return all("strpos");
+            case F::TextReplace: return all("replace");
+            case F::BTrim: return all("btrim");
+            case F::LTrim: return all("ltrim");
+            case F::RTrim: return all("rtrim");
+            case F::Left: return all("left");
+            case F::Right: return all("right");
+            case F::Repeat: return all("repeat");
+            case F::Reverse: return all("reverse");
+            case F::StartsWith: return all("starts_with");
+            case F::Concat: return all("concat");
+            case F::ConcatWs: return all("concat_ws");
+            case F::ConcatOp: return infix("||");
+        }
+        throw std::runtime_error("EXPLAIN VERBOSE cannot print a function of arrays");
+    }
+
+    /// \returns The bytes in hexadecimal digits
+    std::string hex(const std::string & bytes) {
+        static const char digits[] = "0123456789abcdef";
+        std::string out;
+        for (unsigned char c : bytes) {
+            out += digits[c >> 4];
+            out += digits[c & 15];
+        }
+        return out;
+    }
+
+    /// \returns The names of the attributes, in their order
+    std::vector<std::string> sortedNames(const iu_set_t & ius) {
+        std::vector<std::string> out;
+        for (iu_p_t iu : ius) out.push_back(iuName(iu));
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    /// \returns What the operator passes on to its parent
+    iu_set_t passedOn(const Algebra::Logical::Operator & op) {
+        Algebra::Logical::Operator * parent = op.getParent();
+        if (parent == nullptr) return op.getProduced();
+        return Algebra::Logical::computeExpected(parent, const_cast<Algebra::Logical::Operator *>(&op));
+    }
+
+    /// VERBOSE: the values that take the names of others, before the operators are described (parents first): the null-extended attributes of an outer join and the keys of an aggregation
+    void nameDerived(const Algebra::Logical::Operator & op) {
+        namespace L = Algebra::Logical;
+        if (auto * unary = dynamic_cast<const L::UnaryOperator *>(&op)) nameDerived(unary->getChild());
+        if (auto * binary = dynamic_cast<const L::BinaryOperator *>(&op)) {
+            nameDerived(binary->getLeftChild());
+            nameDerived(binary->getRightChild());
+        }
+        if (auto * join = dynamic_cast<const L::Join *>(&op)) {
+            for (auto & [input, output] : join->_nullExtended) names[output] = iuName(input);
+        }
+        if (auto * aggregation = dynamic_cast<const L::Aggregation *>(&op)) {
+            for (auto & key : aggregation->_keys) names[key.output] = iuName(key.input);
+        }
+    }
+
     /// The node of an operator and its inputs; with ANALYZE, a row counter per operator
     Node describe(Algebra::Physical::Operator & op, Database & db, Plan & plan) {
         namespace P = Algebra::Physical;
@@ -495,33 +711,63 @@ namespace QueryCompiler {
         auto field = [&](const std::string & key, const std::string & json) { node.fields.emplace_back(key, json); };
         auto type = [&](const std::string & name) { field("Node Type", quote(name)); };
         const L::Operator & logical = op.getLogicalOperator();
+        const bool v = verbose();
+        auto text = [v](const LE::Expression & e) { return v ? sqlExpression(e) : expression(e); };
+        // VERBOSE: what the operator passes on, the computed values first
+        auto output = [&](std::vector<std::string> computed, const iu_set_t & passed) {
+            if (!v) return;
+            for (auto & name : sortedNames(passed)) {
+                if (std::none_of(computed.begin(), computed.end(), [&](const std::string & c) { return c == name || (c.size() > name.size() + 4 &&
+                                 c.compare(c.size() - name.size() - 4, std::string::npos, " AS " + name) == 0); })) computed.push_back(name);
+            }
+            field("Output", list(computed));
+        };
+        auto joinFields = [&](const L::Join & join) {
+            if (!v) return;
+            field("Join Type", quote(join._nullExtended.empty() ? "Inner" : "Left"));
+        };
 
         if (dynamic_cast<P::TableScan *>(&op)) {
             auto & scan = const_cast<L::TableScan &>(dynamic_cast<const L::TableScan &>(logical));
             type(scan.getIndex() != nullptr ? "Index Scan" : "Table Scan");
             field("Relation Name", quote(tableName(db, scan.getTable())));
             field("Branch", quote(branchName(db, scan.getBranchId())));
+            if (v && qualify) field("Alias", quote(aliases[&op]));
             if (scan.getIndex() != nullptr) field("Index Name", quote(scan.getIndex()->name));
+            if (v && scan.getIndex() != nullptr) field("Index Key", quote(hex(scan.getIndexKey())));
+            output({}, passedOn(logical));
         } else if (dynamic_cast<P::Select *>(&op)) {
             type("Filter");
-            field("Filter", quote(expression(*dynamic_cast<const L::Select &>(logical)._exp)));
+            field("Filter", quote(text(*dynamic_cast<const L::Select &>(logical)._exp)));
+            output({}, passedOn(logical));
         } else if (dynamic_cast<P::Map *>(&op)) {
             type("Map");
             std::vector<std::string> outputs;
-            for (auto & mapping : dynamic_cast<const L::Map &>(logical)._mappings) outputs.push_back(expression(*mapping.exp));
-            field("Output", list(outputs));
+            for (auto & mapping : dynamic_cast<const L::Map &>(logical)._mappings) {
+                outputs.push_back(v ? sqlExpression(*mapping.exp) + " AS " + iuName(mapping.src) : expression(*mapping.exp));
+            }
+            if (v) output(outputs, passedOn(logical));
+            else field("Output", list(outputs));
         } else if (auto * indexJoin = dynamic_cast<P::IndexJoin *>(&op)) {
             type("Index Join");
             field("Index Name", quote(indexJoin->getIndex().name));
+            auto & join = dynamic_cast<const L::Join &>(logical);
             std::string condition;
-            for (auto & e : dynamic_cast<const L::Join &>(logical)._joinExprVec) condition += (condition.empty() ? "" : " AND ") + expression(*e);
+            for (auto & e : join._joinExprVec) condition += (condition.empty() ? "" : " AND ") + text(*e);
             if (!condition.empty()) field("Join Cond", quote(condition));
+            joinFields(join);
+            output({}, passedOn(logical));
         } else if (dynamic_cast<P::HashJoin *>(&op) || dynamic_cast<P::MergeJoin *>(&op)) {
             const bool merge = dynamic_cast<P::MergeJoin *>(&op) != nullptr;
             type(merge ? "Merge Join" : "Hash Join");
+            auto & join = dynamic_cast<const L::Join &>(logical);
             std::string condition;
-            for (auto & e : dynamic_cast<const L::Join &>(logical)._joinExprVec) condition += (condition.empty() ? "" : " AND ") + expression(*e);
+            for (auto & e : join._joinExprVec) condition += (condition.empty() ? "" : " AND ") + text(*e);
             if (!condition.empty()) field(merge ? "Merge Cond" : "Join Cond", quote(condition));
+            joinFields(join);
+            // the values the hash table keeps of each tuple of the build side, its first input
+            if (v && !merge) field("Join Buffer", list(sortedNames(passedOn(op.getChildren().front()->getLogicalOperator()))));
+            output({}, passedOn(logical));
         } else if (dynamic_cast<P::Fixpoint *>(&op)) {
             type("Recursive Union");
         } else if (dynamic_cast<P::WorkingTableScan *>(&op)) {
@@ -529,19 +775,38 @@ namespace QueryCompiler {
         } else if (dynamic_cast<P::Window *>(&op)) {
             auto & window = dynamic_cast<const L::Window &>(logical);
             type("WindowAgg");
-            std::vector<std::string> partition, order, functions;
+            std::vector<std::string> partition, order, functions, outputs;
             for (iu_p_t iu : window._partition) partition.push_back(iuName(iu));
-            for (auto & key : window._order) order.push_back(iuName(key.input) + (key.descending ? " DESC" : ""));
-            static const char * names[] = {"row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
-                                           "last_value", "nth_value", "count", "count", "sum", "avg", "min", "max"};
+            for (auto & key : window._order) {
+                order.push_back(iuName(key.input) + (v ? (key.descending ? " DESC" : " ASC") + std::string(key.nullsFirst ? " NULLS FIRST" : " NULLS LAST")
+                                                       : (key.descending ? " DESC" : "")));
+            }
+            static const char * functionNames[] = {"row_number", "rank", "dense_rank", "percent_rank", "cume_dist", "ntile", "lag", "lead", "first_value",
+                                                   "last_value", "nth_value", "count", "count", "sum", "avg", "min", "max"};
+            static const char * modes[] = {"ROWS", "RANGE", "GROUPS"};
+            auto bound = [](const L::Window::Bound & b) {
+                switch (b.kind) {
+                    case L::Window::BoundKind::UnboundedPreceding: return std::string("UNBOUNDED PRECEDING");
+                    case L::Window::BoundKind::Preceding: return iuName(b.offset) + " PRECEDING";
+                    case L::Window::BoundKind::CurrentRow: return std::string("CURRENT ROW");
+                    case L::Window::BoundKind::Following: return iuName(b.offset) + " FOLLOWING";
+                    default: return std::string("UNBOUNDED FOLLOWING");
+                }
+            };
             for (auto & call : window._calls) {
                 std::string arguments = call.function == L::Window::Function::CountAll ? "*" : "";
                 for (size_t a = 0; a < call.arguments.size(); ++a) arguments += (a ? ", " : "") + iuName(call.arguments[a]);
-                functions.push_back(std::string(names[static_cast<int>(call.function)]) + "(" + arguments + ")");
+                std::string function = std::string(functionNames[static_cast<int>(call.function)]) + "(" + arguments + ")";
+                if (v) {
+                    function += std::string(" ") + modes[static_cast<int>(call.mode)] + " BETWEEN " + bound(call.start) + " AND " + bound(call.end) + " AS " + iuName(call.output);
+                    outputs.push_back(iuName(call.output));
+                }
+                functions.push_back(function);
             }
             if (!partition.empty()) field("Partition Key", list(partition));
             if (!order.empty()) field("Order Key", list(order));
             field("Functions", list(functions));
+            output(outputs, passedOn(logical));
         } else if (dynamic_cast<P::Aggregation *>(&op)) {
             auto & aggregation = dynamic_cast<const L::Aggregation &>(logical);
             type(aggregation._keys.empty() ? "Aggregate" : "HashAggregate");
@@ -551,8 +816,17 @@ namespace QueryCompiler {
             for (auto & a : aggregation._aggregates) {
                 aggregates.push_back(std::string(functions[static_cast<int>(a.function)]) + "(" + (a.input ? iuName(a.input) : "*") + ")");
             }
+            if (v) {
+                for (size_t a = 0; a < aggregates.size(); ++a) aggregates[a] += " AS " + iuName(aggregation._aggregates[a].output);
+            }
             if (!keys.empty()) field("Group Key", list(keys));
             field("Aggregates", list(aggregates));
+            if (v) {
+                std::vector<std::string> outputs;
+                for (auto & key : aggregation._keys) outputs.push_back(iuName(key.output));
+                for (auto & a : aggregation._aggregates) outputs.push_back(iuName(a.output));
+                field("Output", list(outputs));
+            }
         } else if (dynamic_cast<P::GroupBy *>(&op)) {
             type("Aggregate");
             std::vector<std::string> aggregates;
@@ -617,6 +891,8 @@ namespace QueryCompiler {
             std::vector<std::string> outputs;
             if (auto * result = dynamic_cast<const L::Result *>(&logical)) for (iu_p_t iu : result->selection) outputs.push_back(iuName(iu));
             field("Output", list(outputs));
+            if (v && resultColumns.size() == outputs.size()) field("Columns", list(resultColumns));
+            if (v) plan.outputs = outputs;
         } else {
             type("Operator");
         }
@@ -638,26 +914,75 @@ namespace QueryCompiler {
     }
 
     /// Before the code of a query is generated: its plan, and its row counters with ANALYZE
-    void collectScans(Algebra::Physical::Operator & op, Database & db, std::set<std::string> & tables) {
+    /// The table of each scan, its alias (VERBOSE: a table scanned again is t_2, t_3, ...) and the names of its columns
+    void collectScans(Algebra::Physical::Operator & op, Database & db, std::vector<Algebra::Physical::Operator *> & scans) {
         if (dynamic_cast<Algebra::Physical::TableScan *>(&op)) {
             auto & scan = const_cast<Algebra::Logical::TableScan &>(dynamic_cast<const Algebra::Logical::TableScan &>(op.getLogicalOperator()));
             const std::string name = tableName(db, scan.getTable());
-            for (iu_p_t iu : scan.getProduced()) if (iu->iuType == InformationUnit::Type::ColumnRef) scanTables[iu->scanUID] = name;
-            tables.insert(name + "#" + std::to_string(reinterpret_cast<uintptr_t>(&op)));
+            std::string alias = name;
+            for (size_t n = 2; std::any_of(aliases.begin(), aliases.end(), [&](auto & a) { return a.second == alias; }); ++n) alias = name + "_" + std::to_string(n);
+            aliases[&op] = alias;
+            for (iu_p_t iu : scan.getProduced()) if (iu->iuType == InformationUnit::Type::ColumnRef) scanTables[iu->scanUID] = verbose() ? alias : name;
+            for (size_t c = 0; c < scan.getTable().getColumnCount(); ++c) taken.insert(scan.getTable().getCI(c)->columnName);
+            scans.push_back(&op);
         }
-        for (auto * child : op.getChildren()) collectScans(*child, db, tables);
+        for (auto * child : op.getChildren()) collectScans(*child, db, scans);
     }
 
     void record(const std::string & query, Algebra::Physical::Operator & root, Database & db) {
         scanTables.clear();
-        std::set<std::string> scans;
+        names.clear();
+        taken.clear();
+        aliases.clear();
+        computed = 0;
+        std::vector<Algebra::Physical::Operator *> scans;
         collectScans(root, db, scans);
         qualify = scans.size() > 1;
+        if (verbose()) nameDerived(root.getLogicalOperator());
         Plan plan;
         plan.query = query;
         plan.root = describe(root, db, plan);
+        resultColumns.clear();
         active->plans.push_back(std::move(plan));
     }
+
+    /// VERBOSE: puts an operator that the statement applies to the rows of its query (ORDER BY, LIMIT) above the plan of the query, if it ran one; \p rows passed it
+    void wrap(size_t recorded, std::vector<std::pair<std::string, std::string>> fields, uint64_t rows) {
+        if (!verbose() || active->plans.size() != recorded + 1) return;
+        Plan & plan = active->plans.back();
+        Node node;
+        node.fields = std::move(fields);
+        if (active->analyze) {
+            plan.counters.push_back(std::make_unique<uint64_t>(rows));
+            node.rows = plan.counters.back().get();
+        }
+        node.children.push_back(std::move(plan.root));
+        plan.root = std::move(node);
+    }
+
+    /// VERBOSE: the sort of the rows of the query recorded last by the keys (column, descending, NULLs first); the first \p visible columns remain
+    void wrapSort(size_t recorded, const std::vector<std::tuple<size_t, bool, bool>> & keys, size_t visible, uint64_t rows) {
+        if (!verbose() || active->plans.size() != recorded + 1) return;
+        std::vector<std::string> & outputs = active->plans.back().outputs;
+        std::vector<std::string> sortKeys;
+        for (auto & [column, descending, nullsFirst] : keys) {
+            if (column >= outputs.size()) return;
+            sortKeys.push_back(outputs[column] + (descending ? " DESC" : " ASC") + (nullsFirst ? " NULLS FIRST" : " NULLS LAST"));
+        }
+        outputs.resize(std::min(visible, outputs.size()));
+        wrap(recorded, {{"Node Type", quote("Sort")}, {"Sort Key", list(sortKeys)}, {"Output", list(outputs)}}, rows);
+    }
+
+    /// VERBOSE: the rows from \p offset on, at most \p count (none: all), of the query recorded last
+    void wrapLimit(size_t recorded, std::optional<uint64_t> count, uint64_t offset, uint64_t rows) {
+        if (!verbose() || active->plans.size() != recorded + 1) return;
+        const std::vector<std::string> & outputs = active->plans.back().outputs;
+        wrap(recorded, {{"Node Type", quote("Limit")}, {"Count", count ? std::to_string(*count) : "null"}, {"Offset", std::to_string(offset)},
+                        {"Output", list(outputs)}}, rows);
+    }
+
+    /// \returns The number of plans recorded so far, for wrap()
+    size_t recorded() { return active != nullptr ? active->plans.size() : 0; }
 
     void render(const Node & node, const std::string & indent, std::vector<std::pair<std::string, std::string>> extra,
                 uint64_t rows, bool analyze, std::string & out, const std::vector<const Node *> * repeats = nullptr) {
@@ -737,7 +1062,7 @@ namespace QueryCompiler {
 
     /// EXPLAIN [ ANALYZE ] [ VERBOSE ] [ ( option [ , ... ] ) ] statement
     /// \returns Whether the statement is EXPLAIN; then \p analyze and the explained \p statement
-    bool parse(const std::string & query, bool & analyze, std::string & statement) {
+    bool parse(const std::string & query, bool & analyze, bool & verbose, std::string & statement) {
         size_t i = 0;
         auto skip = [&]() { while (i < query.size() && std::isspace(static_cast<unsigned char>(query[i]))) ++i; };
         auto word = [&]() {
@@ -750,6 +1075,7 @@ namespace QueryCompiler {
         };
         if (word() != "explain") return false;
         analyze = false;
+        verbose = false;
         for (;;) {
             const size_t before = i;
             skip();
@@ -765,9 +1091,13 @@ namespace QueryCompiler {
                         if (value.empty() || value == "true" || value == "on" || value == "1") analyze = true;
                         else if (value == "false" || value == "off" || value == "0") analyze = false;
                         else throw tardisParser::syntactical_error("invalid value for ANALYZE: " + value);
+                    } else if (option == "verbose") {
+                        if (value.empty() || value == "true" || value == "on" || value == "1") verbose = true;
+                        else if (value == "false" || value == "off" || value == "0") verbose = false;
+                        else throw tardisParser::syntactical_error("invalid value for VERBOSE: " + value);
                     } else if (option == "format") {
                         if (value != "json") throw tardisParser::syntactical_error("EXPLAIN supports FORMAT JSON only");
-                    } else if (option != "verbose" && option != "costs" && option != "timing" && option != "summary") {
+                    } else if (option != "costs" && option != "timing" && option != "summary") {
                         throw tardisParser::syntactical_error("unrecognized EXPLAIN option \"" + option + "\"");
                     }
                     if (i < query.size() && query[i] == ',') { ++i; continue; }
@@ -779,7 +1109,7 @@ namespace QueryCompiler {
             const size_t wordStart = i;
             const std::string w = word();
             if (w == "analyze") { analyze = true; continue; }
-            if (w == "verbose") continue;
+            if (w == "verbose") { verbose = true; continue; }
             i = (w.empty()) ? before : wordStart;
             break;
         }
@@ -834,7 +1164,7 @@ namespace QueryCompiler {
 
     static void compileAndExecuteStatement(const std::string &query, Database &db, void *callbackFunction);
 
-    static StatementResult executeExplain(const std::string & statement, bool analyze, Database & db, const std::string & branch,
+    static StatementResult executeExplain(const std::string & statement, bool analyze, bool verbose, Database & db, const std::string & branch,
                                           const std::function<void(Native::Sql::SqlTuple *)> & sink,
                                           const std::function<void(const StatementResult &)> & described,
                                           const Transaction * transaction);
@@ -893,15 +1223,15 @@ namespace QueryCompiler {
                 return clock.finish();
             }
         }
-        bool analyze = false;
+        bool analyze = false, verbose = false;
         std::string explained;
-        if (explain::parse(query, analyze, explained)) {
+        if (explain::parse(query, analyze, verbose, explained)) {
             // the plan as it is, not as a tuple
             auto print = [callbackFunction](Native::Sql::SqlTuple * tuple) {
                 if (callbackFunction != nullptr) reinterpret_cast<void (*)(Native::Sql::SqlTuple *)>(callbackFunction)(tuple);
                 else std::cout << Native::Sql::toString(*tuple->values[0]) << "\n";
             };
-            executeExplain(explained, analyze, db, "master", print, nullptr, nullptr);
+            executeExplain(explained, analyze, verbose, db, "master", print, nullptr, nullptr);
             return clock.finish();
         }
         // ALTER TABLE, whose follow-ups execute() runs
@@ -2350,6 +2680,7 @@ namespace QueryCompiler {
 
         if (described) described(result);
 
+        if (explain::verbose()) explain::resultColumns = result.columnNames;
         auto queryFunc = compileQuery(query, queryTree, queryContext);
         if (queryFunc == nullptr) return result;
         if (explain::active != nullptr && !explain::active->analyze) return result; // EXPLAIN: the plan only
@@ -3098,12 +3429,14 @@ namespace QueryCompiler {
         const uint64_t offset = number(limit.offset, "OFFSET").value_or(0);
         std::mutex mutex; // the workers of a query call the sink in parallel
         uint64_t seen = 0, emitted = 0;
+        const size_t recorded = explain::recorded();
         StatementResult result = executeAny(limit.query, db, branch, [&](Native::Sql::SqlTuple * tuple) {
             std::lock_guard<std::mutex> lock(mutex);
             if (seen++ < offset || (count && emitted >= *count)) return;
             ++emitted;
             sink(tuple);
         }, described, transaction);
+        explain::wrapLimit(recorded, count, offset, emitted);
         result.rows = emitted;
         return result;
     }
@@ -3343,6 +3676,7 @@ namespace QueryCompiler {
         std::vector<std::vector<Native::Sql::value_op_t>> rows;
         std::deque<std::string> strings; // the characters of the copied varchar and char values
         std::mutex mutex;
+        const size_t recorded = explain::recorded();
         StatementResult result = executeAny(order.query, db, branch, [&](Native::Sql::SqlTuple * tuple) {
             std::lock_guard<std::mutex> lock(mutex);
             std::vector<Native::Sql::value_op_t> row;
@@ -3394,6 +3728,9 @@ namespace QueryCompiler {
             return false;
         });
 
+        std::vector<std::tuple<size_t, bool, bool>> sortKeys;
+        for (auto & key : keys) sortKeys.emplace_back(key.column, key.descending, key.nullsFirst);
+        explain::wrapSort(recorded, sortKeys, visible, rows.size());
         result.columnNames.resize(visible);
         result.columnTypes.resize(visible);
         if (described) described(result);
@@ -3406,13 +3743,14 @@ namespace QueryCompiler {
     }
 
     /// EXPLAIN [ANALYZE] of \p statement: one row, the plan in JSON
-    static StatementResult executeExplain(const std::string & statement, bool analyze, Database & db, const std::string & branch,
+    static StatementResult executeExplain(const std::string & statement, bool analyze, bool verbose, Database & db, const std::string & branch,
                                           const std::function<void(Native::Sql::SqlTuple *)> & sink,
                                           const std::function<void(const StatementResult &)> & described,
                                           const Transaction * transaction) {
         if (explain::active != nullptr) throw tardisParser::syntactical_error("EXPLAIN cannot explain EXPLAIN");
         explain::State state;
         state.analyze = analyze;
+        state.verbose = verbose;
         explain::active = &state;
         struct Reset { ~Reset() { explain::active = nullptr; } } reset;
 
@@ -3441,15 +3779,154 @@ namespace QueryCompiler {
         return result;
     }
 
+    StatementResult executePlan(const std::string & json, Database & db, const std::function<void(Native::Sql::SqlTuple *)> & sink,
+                                const std::function<void(const StatementResult &)> & described, bool explainPlan) {
+        timing::Statement clock;
+        if (explain::active != nullptr) throw tardisParser::syntactical_error("EXPLAIN cannot explain a JSON plan");
+        explain::State state;
+        state.analyze = state.verbose = true;
+        if (explainPlan) explain::active = &state;
+        struct Reset { ~Reset() { explain::active = nullptr; } } reset;
+        const Timing before = timing::current;
+        const double llvmBefore = QueryExecutor::runTimes().compilation;
+        const auto start = timing::Clock::now();
+
+        jsonplan::Value document;
+        {
+            timing::Phase phase(timing::current.parsing);
+            document = jsonplan::parse(json);
+        }
+        QueryContext queryContext(db);
+        ModuleGen moduleGen("QueryModule");
+        // latched as a query of the relations the plan scans
+        auto & parserResult = queryContext.analyzingContext.parserResult;
+        parserResult.opType = semanticalAnalysis::SQLParserResult::Select;
+        parserResult.selectStmt = new semanticalAnalysis::SelectStatement();
+        for (auto & name : jsonplan::relations(document)) {
+            semanticalAnalysis::Relation relation;
+            relation.name = name;
+            parserResult.selectStmt->relations.push_back(relation);
+        }
+        StatementLatches latches(db, parserResult);
+        jsonplan::Plan plan;
+        {
+            timing::Phase phase(timing::current.analysis);
+            plan = jsonplan::build(document, queryContext.analyzingContext);
+        }
+        latches.latchReadBranches(db, queryContext.analyzingContext.branchIds);
+        for (auto & [column, descending, nullsFirst] : plan.sortKeys) {
+            if (!Native::Sql::hasOrder(plan.columnTypes[column])) {
+                throw semanticalAnalysis::semantic_sql_error("ORDER BY of a column of type " + Sql::getName(plan.columnTypes[column]) + " is not supported");
+            }
+        }
+
+        StatementResult result;
+        result.tag = "SELECT";
+        result.returnsRows = true;
+        result.columnNames = plan.columnNames;
+        result.columnTypes = plan.columnTypes;
+        result.columnNames.resize(plan.visible);
+        result.columnTypes.resize(plan.visible);
+        if (described && !explainPlan) described(result);
+
+        // the rows from the offset on, up to the count, after the sort; of a sorted plan copied first (the sink may run in several threads at once)
+        std::vector<std::vector<Native::Sql::value_op_t>> rows;
+        std::deque<std::string> strings;
+        std::mutex mutex;
+        uint64_t seen = 0, emitted = 0;
+        std::exception_ptr failure;
+        auto deliver = [&](Native::Sql::SqlTuple * tuple) {
+            if (seen++ < plan.offset || (plan.count && emitted >= *plan.count)) return;
+            ++emitted;
+            if (!explainPlan) sink(tuple);
+        };
+        queryContext.tupleSink = [&](Native::Sql::SqlTuple * tuple) {
+            if (failure) return;
+            try {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!plan.sorted) {
+                    deliver(tuple);
+                    return;
+                }
+                std::vector<Native::Sql::value_op_t> row;
+                for (auto & value : tuple->values) row.push_back(order::copy(*value, strings));
+                rows.push_back(std::move(row));
+            } catch (...) {
+                failure = std::current_exception();
+            }
+        };
+
+        if (explainPlan) explain::resultColumns = plan.columnNames;
+        const size_t recorded = explain::recorded();
+        auto queryFunc = compileQuery("(JSON plan)", plan.tree, queryContext);
+        if (queryFunc == nullptr) return result;
+        QueryContext::constructBranchLineages(queryContext.analyzingContext.branchIds, queryContext);
+        std::vector<llvm::GenericValue> args(2);
+        args[0].IntVal = llvm::APInt(64, 5);
+        args[1].PointerVal = (void *) &queryContext;
+        QueryExecutor::executeFunction(queryFunc, args, (void *) &printFunction);
+        if (failure) std::rethrow_exception(failure);
+
+        if (plan.sorted) {
+            auto isNull = [](const Native::Sql::Value & v) {
+                return Native::Sql::isNullable(v) && static_cast<const Native::Sql::NullableValue &>(v).isNull();
+            };
+            std::stable_sort(rows.begin(), rows.end(), [&](const auto & x, const auto & y) {
+                for (auto & [column, descending, nullsFirst] : plan.sortKeys) {
+                    const Native::Sql::Value & a = *x[column], & b = *y[column];
+                    const bool aNull = isNull(a), bNull = isNull(b);
+                    if (aNull || bNull) {
+                        if (aNull == bNull) continue;
+                        return aNull == nullsFirst;
+                    }
+                    const int c = Native::Sql::compareValues(Native::Sql::getAssociatedValue(a), Native::Sql::getAssociatedValue(b));
+                    if (c != 0) return descending ? c > 0 : c < 0;
+                }
+                return false;
+            });
+            explain::wrapSort(recorded, plan.sortKeys, plan.visible, rows.size());
+            for (auto & row : rows) {
+                row.resize(plan.visible);
+                Native::Sql::SqlTuple tuple(std::move(row));
+                deliver(&tuple);
+            }
+        }
+        if (plan.limited) explain::wrapLimit(recorded, plan.count, plan.offset, emitted);
+        result.rows = emitted;
+
+        if (explainPlan) {
+            // one row, the plan as it ran
+            const double elapsed = timing::since(start);
+            const Timing & after = timing::current;
+            const double planning = (after.parsing - before.parsing) + (after.analysis - before.analysis);
+            const double translation = after.translation - before.translation;
+            const double llvm = QueryExecutor::runTimes().compilation - llvmBefore;
+            const std::string json = explain::document(state, planning, translation, llvm, std::max(0.0, elapsed - planning - translation - llvm));
+            result = StatementResult();
+            result.tag = "EXPLAIN";
+            result.columnNames = {"QUERY PLAN"};
+            result.columnTypes = {Sql::getTextTy(false)};
+            result.returnsRows = true;
+            result.rows = 1;
+            if (described) described(result);
+            std::vector<Native::Sql::value_op_t> values;
+            values.push_back(Native::Sql::castColumnValue(json, Sql::getTextTy(false)));
+            Native::Sql::SqlTuple tuple(std::move(values));
+            sink(&tuple);
+        }
+        result.timing = clock.finish();
+        return result;
+    }
+
     StatementResult execute(const std::string & query, Database & db, const std::string & branch,
                             const std::function<void(Native::Sql::SqlTuple *)> & sink,
                             const std::function<void(const StatementResult &)> & described,
                             const Transaction * transaction) {
         timing::Statement clock;
-        bool analyze = false;
+        bool analyze = false, verbose = false;
         std::string explained;
-        StatementResult result = explain::parse(query, analyze, explained)
-                ? executeExplain(explained, analyze, db, branch, sink, described, transaction)
+        StatementResult result = explain::parse(query, analyze, verbose, explained)
+                ? executeExplain(explained, analyze, verbose, db, branch, sink, described, transaction)
                 : executeAny(query, db, branch, sink, described, transaction);
         if (auto pending = std::exchange(followUps::pending, std::nullopt)) {
             // under the latch of the catalog, as the statement changed it

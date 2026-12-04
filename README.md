@@ -252,7 +252,13 @@ runs a query per step. Hash joins build their table of the smaller of two scanne
 generated code keeps values in registers and is simplified before it is compiled; the machine code of
 recursive queries, which runs many times, is optimised too (`test/compiled_query_test.cpp`). `EXPLAIN [ANALYZE]` returns the plan as JSON, with the rows of each
 operator, and `\timing` in the `sql` shell splits the time into compilation and execution
-(`test/explain_test.cpp`). `ORDER BY` sorts the result of any query by positions, names or aliases of
+(`test/explain_test.cpp`). `EXPLAIN VERBOSE` (or `EXPLAIN (VERBOSE, FORMAT JSON)`) adds what each operator passes on, with
+every computed value named (`x1`, `x2`, ... ; a table scanned twice as `t_2`), aggregates and window functions with their names and
+frames, the key of an index scan, the type of a join and the values the hash table of a hash join keeps, and `ORDER BY` and
+`LIMIT` as `Sort` and `Limit` above the plan; its expressions are SQL. Such a plan of a query runs again as it is (operators,
+join methods and build sides included): `\ip FILE` in the `sql` shell shows its rows, `\ipa FILE` its number of rows and times,
+and `\ipe FILE` the plan as it ran, with the rows of each operator (`QueryCompiler::executePlan`, `test/json_plan_test.cpp`).
+Plans of several queries (`WITH`, set operations, subqueries) and of writes do not run from JSON. `ORDER BY` sorts the result of any query by positions, names or aliases of
 its columns and by expressions, also of columns that are not selected and of aggregates, with `ASC`,
 `DESC`, `NULLS FIRST` and `LAST` (as in PostgreSQL, `NULL` sorts after all values ascending); strings
 sort by their bytes, as in collation C (`test/order_test.cpp`). A join takes each condition `=` whose
@@ -303,6 +309,12 @@ Statements end with `;` and may span several lines. The arrow keys scroll throug
 which are kept in `~/.tardisdb_history`. `\?` lists the backslash commands: `\q` (quit), `\i FILE`
 (execute a file), `\d` and `\d TABLE` (tables and their columns), `\b` (branches), `\timing`, and `\store FILE` and
 `\load FILE` ([snapshots](#snapshots-store-and-load) of the whole database).
+`\ip FILE`, `\ipa FILE` and `\ipe FILE` execute a plan that `EXPLAIN VERBOSE` wrote (see [Branch-aware SQL](#branch-aware-sql)).
+`\o FILE` sends the rows (and plans) to a file, `\o` alone back to the terminal; the rows come with the column names and
+their number (`\t off`, the default); `\t on` shows only the rows. `\r FILE` appends the times of every statement to a CSV
+file (statement, rows, compilation and execution time in seconds) until `\r` alone. `\set NAME VALUE` sets a variable, which
+`:NAME` (or `:'NAME'`, as a quoted literal) stands for in statements, and a setting of the compiler such as `enable_hashjoin`;
+`\set` alone lists them.
 `\set repeat N` runs each query N times (showing the rows of the last run), and `\record FILE FIELDS` appends the times
 of the next statement to a CSV file: the fields, then the least, greatest, median, relative median absolute deviation,
 mean and deviation of the execution and compilation times of its runs, in seconds.

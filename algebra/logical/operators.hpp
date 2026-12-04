@@ -252,7 +252,11 @@ using join_expr_vec_t = std::vector<logical_exp_op_t>;
 
 class Join : public BinaryOperator {
 public:
-    enum class Method { Hash } _method;
+    /// Hash: the translation chooses (a hash join of the smaller side, an index or a merge join); the others, of plans read from JSON, are taken as they are: a hash join building the left side, a merge join, an index join on the right side
+    enum class Method { Hash, BuildLeft, Merge, Index } _method;
+
+    /// of Method::Index: the name of the index of the right side
+    std::string _index;
 
     join_expr_vec_t _joinExprVec;
 
