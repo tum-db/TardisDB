@@ -772,6 +772,9 @@ Text::Text(uint8_t len, const uint8_t * bytes) :
     Value(::Sql::getTextTy())
 {
     assert(len <= 15);
+    // equals() compares all bytes of a string in place
+    value[0] = 0;
+    value[1] = 0;
     uint8_t * data = reinterpret_cast<uint8_t *>(value.data());
     data[0] = len;
     std::memcpy(&data[1], bytes, len);
