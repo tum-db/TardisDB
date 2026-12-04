@@ -23,6 +23,7 @@
 #include <llvm/Support/TargetSelect.h>
 
 #include "foundations/Database.hpp"
+#include "foundations/Snapshot.hpp"
 #include "queryCompiler/queryCompiler.hpp"
 #include "runtime/SqlTuple.hpp"
 #include <readline/readline.h>
@@ -207,10 +208,10 @@ static void handleQuery(Database & db, const std::string & text, bool showTiming
     }
 }
 
-static bool handleBackslash(Database & db, const std::string & command, bool & showTiming);
+static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & command, bool & showTiming);
 
 /// \returns Whether the file asked to quit
-static bool executeFile(Database & db, const std::string & filename, bool & showTiming)
+static bool executeFile(std::unique_ptr<Database> & db, const std::string & filename, bool & showTiming)
 {
     std::ifstream file(filename);
     if (!file.is_open()) {
@@ -226,7 +227,7 @@ static bool executeFile(Database & db, const std::string & filename, bool & show
         }
         if (!inString && trimmed.compare(0, 2, "\\i") == 0) {
             // run what precedes the inclusion, then the included file relative to this one
-            handleQuery(db, text, showTiming);
+            handleQuery(*db, text, showTiming);
             text.clear();
             std::filesystem::path included(trim(trimmed.substr(2)));
             if (included.is_relative()) {
@@ -244,12 +245,12 @@ static bool executeFile(Database & db, const std::string & filename, bool & show
             continue;
         }
         if (appendLine(text, inString, line)) {
-            handleQuery(db, text, showTiming);
+            handleQuery(*db, text, showTiming);
             text.clear();
         }
     }
     if (!trim(text).empty()) {
-        handleQuery(db, text, showTiming);
+        handleQuery(*db, text, showTiming);
     }
     return false;
 }
@@ -264,6 +265,8 @@ static void printHelp()
               << "  \\d        List tables\n"
               << "  \\d TABLE  Describe table\n"
               << "  \\b        List branches\n"
+              << "  \\store FILE  Store the database with its branches, versions and indexes in FILE\n"
+              << "  \\load FILE   Replace the database by the one stored in FILE (also: sql FILE)\n"
               << "  \\timing   Toggle timing display (compilation and execution)\n"
               << "  \\set repeat N        Run each query N times (and show the rows of the last run)\n"
               << "  \\record FILE FIELDS  Append the times of the next statement to the CSV file, after the fields\n";
@@ -321,7 +324,7 @@ static void listBranches(Database & db)
 }
 
 /// \returns Whether the shell should quit
-static bool handleBackslash(Database & db, const std::string & command, bool & showTiming)
+static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & command, bool & showTiming)
 {
     if (command == "\\q") {
         return true;
@@ -335,11 +338,29 @@ static bool handleBackslash(Database & db, const std::string & command, bool & s
             return executeFile(db, filename, showTiming);
         }
     } else if (command == "\\d") {
-        listTables(db);
+        listTables(*db);
     } else if (command.compare(0, 3, "\\d ") == 0) {
-        describeTable(db, trim(command.substr(2)));
+        describeTable(*db, trim(command.substr(2)));
     } else if (command == "\\b") {
-        listBranches(db);
+        listBranches(*db);
+    } else if (command.compare(0, 6, "\\store") == 0 || command.compare(0, 5, "\\load") == 0) {
+        const bool store = command[1] == 's';
+        const std::string filename = trim(command.substr(store ? 6 : 5));
+        if (filename.empty()) {
+            std::cerr << "Usage: " << (store ? "\\store" : "\\load") << " FILE" << std::endl;
+            return false;
+        }
+        try {
+            if (store) {
+                Snapshot::store(*db, filename);
+                std::cout << "Stored the database in " << filename << std::endl;
+            } else {
+                db = Snapshot::load(filename);
+                std::cout << "Loaded the database from " << filename << std::endl;
+            }
+        } catch (const std::exception & e) {
+            std::cerr << "Error: " << e.what() << std::endl;
+        }
     } else if (command.compare(0, 5, "\\set ") == 0) {
         std::istringstream in(command.substr(5));
         std::string name, value;
@@ -375,7 +396,7 @@ static void addHistory(const std::string & entry)
     add_history_time(("#" + std::to_string(std::time(nullptr))).c_str());
 }
 
-static void prompt(Database & db)
+static void prompt(std::unique_ptr<Database> & db)
 {
     bool showTiming = false;
 
@@ -431,7 +452,7 @@ static void prompt(Database & db)
             complete = appendLine(text, inString, next);
         }
         addHistory(entry);
-        handleQuery(db, text, showTiming);
+        handleQuery(*db, text, showTiming);
     }
 
     if (!historyFile.empty()) {
@@ -449,13 +470,23 @@ int main(int argc, char * argv[])
 
     {
         auto db = std::make_unique<Database>();
-        if (argc > 1) {
-            // sql FILE...: execute the files and quit
-            bool showTiming = false;
-            for (int i = 1; i < argc && !executeFile(*db, argv[i], showTiming); ++i) {
+        // sql FILE...: load the snapshots, execute the other files and quit, or prompt if there are only snapshots
+        bool showTiming = false, scripts = false;
+        for (int i = 1; i < argc; ++i) {
+            if (Snapshot::isSnapshot(argv[i])) {
+                try {
+                    db = Snapshot::load(argv[i]);
+                } catch (const std::exception & e) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                    return 1;
+                }
+            } else {
+                scripts = true;
+                if (executeFile(db, argv[i], showTiming)) break;
             }
-        } else {
-            prompt(*db);
+        }
+        if (!scripts) {
+            prompt(db);
         }
     }
 

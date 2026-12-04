@@ -298,6 +298,9 @@ void diff_branches(Table & table, branch_id_t a, branch_id_t b, std::vector<Diff
 
 void destroy_chain(VersionEntry * version_entry);
 
+/// \returns A version with \p tuple_size bytes of tuple data of \p columns columns, counted by live_versions() (for snapshots)
+VersionedTupleStorage * allocate_version(size_t tuple_size, uint32_t columns);
+
 std::unique_ptr<Native::Sql::SqlTuple> get_current_master(tid_t tid, Table & table);
 
 template<typename RegisterType>

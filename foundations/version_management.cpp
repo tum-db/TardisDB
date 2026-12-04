@@ -52,15 +52,18 @@ bool collect_garbage = true;
 bool overwrite_own_versions = true;
 size_t version_map_after_scans = 0;
 
-static VersionedTupleStorage * create_chain_element(Table & table, size_t tuple_size) {
-    size_t size = sizeof(VersionedTupleStorage) + tuple_size;
-    void * mem = std::malloc(size);
+VersionedTupleStorage * allocate_version(size_t tuple_size, uint32_t columns) {
+    void * mem = std::malloc(sizeof(VersionedTupleStorage) + tuple_size);
     VersionedTupleStorage * storage = new (mem) VersionedTupleStorage();
-    // every version holds all columns of the table (complete_tuple())
-    storage->columns = table.getColumnCount();
+    storage->columns = columns;
     ++version_count;
     version_bytes += malloc_usable_size(mem);
     return storage;
+}
+
+static VersionedTupleStorage * create_chain_element(Table & table, size_t tuple_size) {
+    // every version holds all columns of the table (complete_tuple())
+    return allocate_version(tuple_size, table.getColumnCount());
 }
 
 static void free_chain_element(const void * element) {

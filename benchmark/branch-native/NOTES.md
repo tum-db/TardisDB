@@ -131,6 +131,21 @@ morsel-driven (`foundations/Parallel.*`):
   destructor of the table skips it. The tables are not in the catalog, so merges, branch drops and GC
   never see them. MNIST at limit 2, 200 hidden units, 300 steps: 124 s and 12.3 GB before, 86 s and
   5.7 GB after; a kept row takes about 56 bytes instead of 177 (3000 steps: about 27 GB instead of 84 GB).
+* **Snapshots** (`foundations/Snapshot.cpp`, `\store FILE` and `\load FILE` of `sql`): the database in one
+  file as it is in memory, so that branches keep sharing versions. Per table the columns (with their
+  defaults and conversions), the schemas of the branches, the columns in place, the membership (bitmap,
+  states and entries; a snapshot loads only in a build with the same `LAZY_MEMBERSHIP`), per tuple its
+  chain from the head with the position of the version `next_in_branch` names, the write and delete lists,
+  and the indexes with those they inherit (postings; the trees are rebuilt); per database the branches, the
+  identifier tree with its labels and free identifiers, and the bases of merges. Text and arrays are
+  stored as their bytes and put into the string pool on load; the handles, padding and the unused
+  characters of strings are cleared, so the same database gives the same bytes, also once loaded and
+  stored again. The head identifiers (and stamps) are recomputed, version maps and scan counts start
+  anew. Checked by `test/snapshot_test.cpp` (every table in every branch and the `DIFF` of each branch
+  against its parent equal after the load, and statements continue alike on both; random statements over
+  forks, merges and drops, stored and loaded between them; versions counted; cut and other files refused),
+  with eager and lazy membership and with compiled lineage. A short string in place (`Text(len, bytes)`)
+  now has its unused bytes zeroed, which `Text::equals` compares.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.

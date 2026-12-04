@@ -21,7 +21,7 @@ make -j branchBench tester sql pgserver
 | Target | |
 |---|---|
 | `sql` | interactive shell over an empty in-memory database (see [SQL shell](#sql-shell)) |
-| `pgserver` | server for PostgreSQL clients: `pgserver -p 55433`, then `psql -h 127.0.0.1 -p 55433` |
+| `pgserver` | server for PostgreSQL clients: `pgserver -p 55433`, then `psql -h 127.0.0.1 -p 55433 -d tardisdb` |
 | `branchBench` | the benchmark driver of the paper (`--mode=depth`, `crossbranch`, `agentic`, `fork`, `cycles`, `verify`, ...) |
 | `tester` | the test suite; it passes except for `InteropTest.*`, which crashes on the original TardisDB as well |
 
@@ -284,8 +284,9 @@ format (tabs between fields, backslash escapes, `\N` for `NULL`); `FORMAT csv` i
 (fields in quotes may hold the delimiter, quotes and line breaks); `FORMAT tbl` is the format of the
 TPC-H tools (`|` without quotes; a line may end with `|`). An unquoted empty field of csv and tbl, or
 the text given as `NULL`, is `NULL` in a nullable column. `COPY FROM` checks every record before it inserts one, so that an error
-leaves the table as it was; it holds one record at a time. The server reads and writes the files
-(`test/copy_test.cpp`). `schemas/` holds the schemas of TPC-H and TPC-C.
+leaves the table as it was; it reads the file into memory and converts its pieces in parallel. The
+server reads and writes the files (`test/copy_test.cpp`; [saving and reloading a
+database](#saving-and-reloading-a-database)). `schemas/` holds the schemas of TPC-H and TPC-C.
 
 `pgserver` answers psql's `\d`, `\dt`, `\d table` (the columns of the session's branch), `\l` and
 `\dn`, which query `pg_catalog`; TardisDB has no `pg_catalog`, so other backslash commands of psql
@@ -296,13 +297,115 @@ authentication.
 
 ## SQL shell
 
-`sql` starts an empty in-memory database with an interactive prompt; `sql FILE...` executes the files and quits.
+`sql` starts an empty in-memory database with an interactive prompt; `sql FILE...` executes the files and quits
+(a snapshot among them is loaded instead; with only snapshots, the prompt follows).
 Statements end with `;` and may span several lines. The arrow keys scroll through earlier statements,
 which are kept in `~/.tardisdb_history`. `\?` lists the backslash commands: `\q` (quit), `\i FILE`
-(execute a file), `\d` and `\d TABLE` (tables and their columns), `\b` (branches) and `\timing`.
+(execute a file), `\d` and `\d TABLE` (tables and their columns), `\b` (branches), `\timing`, and `\store FILE` and
+`\load FILE` ([snapshots](#snapshots-store-and-load) of the whole database).
 `\set repeat N` runs each query N times (showing the rows of the last run), and `\record FILE FIELDS` appends the times
 of the next statement to a CSV file: the fields, then the least, greatest, median, relative median absolute deviation,
 mean and deviation of the execution and compilation times of its runs, in seconds.
+
+## Saving and reloading a database
+
+TardisDB keeps its tables in main memory and writes nothing to disk by itself (no log, no checkpoints):
+quitting `sql` or stopping `pgserver` loses the database unless it was stored.
+
+### Snapshots: `\store` and `\load`
+
+`\store FILE` in the `sql` shell writes the whole database into one file: the tables with their columns,
+also those that branches added or converted, every branch with its versions, its membership and its writes,
+the indexes of every branch (also inherited ones), and the bases of merges. `\load FILE` replaces the
+database of the shell by the stored one, and `sql FILE` starts with it (`sql FILE script.sql` runs the
+script on it and quits). The loaded database is the stored one: branches share the versions of their
+parents, and `DIFF`, `MERGE` and `DROP BRANCH` work as before (`test/snapshot_test.cpp`).
+
+```
+~/TardisDB/build/sql
+sql> CREATE TABLE customer ( c_id integer NOT NULL, c_name varchar(30), c_balance numeric(12,2) );
+sql> COPY customer FROM 'customers.csv' WITH (FORMAT csv, HEADER);
+sql> CREATE INDEX ON customer (c_id);
+sql> CREATE BRANCH trial FROM main;
+sql> UPDATE customer VERSION trial SET c_balance = c_balance * 1.1 WHERE c_id = 42;
+sql> \store mydb.db
+Stored the database in mydb.db
+sql> \q
+
+~/TardisDB/build/sql mydb.db                 # or \load mydb.db in a running shell
+sql> SELECT * FROM DIFF(customer VERSION trial, customer VERSION main);
+```
+
+* Nothing is stored automatically: `\store` again before quitting to keep later changes. It writes
+  `FILE.tmp` and renames it to `FILE`, so an interrupted `\store` leaves the previous snapshot as it was.
+* A snapshot holds the data as the build keeps it in memory. It loads in a build with the same
+  `LAZY_MEMBERSHIP`, whose membership it holds; the visibility options (`INTERVAL_VISIBILITY`,
+  `COMPILED_LINEAGE`) may differ. A file of another build, or a damaged or cut one, is refused with an error.
+* The file is as large as the data in memory: the 60000 rows of 785 `float` columns of the MNIST
+  training set take 757 MB, stored in 0.6 s and loaded in 0.6 s. The same database gives the same bytes.
+* Settings (`SET`) and the state of the shell (`\timing`, `\set repeat`) are not stored. `pgserver` has no
+  `\store`, since psql executes backslash commands itself; there, use `COPY` as below.
+
+### Tables as CSV files: `COPY`
+
+To exchange tables with other systems, or with `pgserver`, put the schema into a script, save the tables
+with `COPY ... TO`, and load them with `COPY ... FROM` the next time. The server reads and writes the
+files, relative to the directory it was started in (psql's `\copy` and `COPY ... FROM STDIN` are not
+supported); the directory of the files must exist. Both `FORMAT csv` and the default text format give
+back every value as it was: `NULL` apart from the empty string, quotes, delimiters and line breaks in
+strings, arrays, and doubles to the last bit.
+
+A directory `~/mydb` with three scripts, here for a table `customer` and its fork `trial`:
+
+```sql
+-- schema.sql: the tables and their indexes (\d TABLE and SHOW COLUMNS FROM TABLE show the columns)
+CREATE TABLE customer ( c_id integer NOT NULL, c_name varchar(30), c_balance numeric(12,2) );
+CREATE INDEX ON customer (c_id);
+
+-- save.sql: one file per table and branch
+COPY customer TO 'data/customer.csv' WITH (FORMAT csv, HEADER);
+COPY customer VERSION trial TO 'data/customer_trial.csv' WITH (FORMAT csv, HEADER);
+
+-- load.sql: the schema, then the rows of main, then those of each branch
+\i schema.sql
+COPY customer FROM 'data/customer.csv' WITH (FORMAT csv, HEADER);
+CREATE BRANCH trial FROM main;
+DELETE FROM customer VERSION trial;
+COPY customer VERSION trial FROM 'data/customer_trial.csv' WITH (FORMAT csv, HEADER);
+```
+
+The first time, create the tables and load the initial data, work, and save before quitting:
+
+```
+mkdir -p ~/mydb/data && cd ~/mydb
+~/TardisDB/build/sql
+sql> \i schema.sql
+sql> COPY customer FROM 'customers.csv' WITH (FORMAT csv, HEADER);
+sql> CREATE BRANCH trial FROM main;
+sql> ...
+sql> \i save.sql
+sql> \q
+```
+
+The next time, `\i load.sql` brings the database back (from `~/mydb`, then `\i save.sql` again before
+quitting); `sql load.sql queries.sql save.sql` does the same without a prompt. With `pgserver`, start it in
+the directory of the files and run the scripts through psql from there too, since psql reads `\i` itself:
+
+```
+cd ~/mydb && ~/TardisDB/build/pgserver -p 55433 &
+psql -h 127.0.0.1 -p 55433 -d tardisdb -f load.sql
+...                                                     # work with any client
+psql -h 127.0.0.1 -p 55433 -d tardisdb -f save.sql      # before stopping the server
+```
+
+What the CSV files do not keep (a snapshot keeps all of it):
+
+* A reloaded branch shares no versions with its parent: it holds a copy of each of its rows, `DIFF`
+  lists all of them, and `MERGE` deletes the rows of the target and inserts the branch's. Merge a branch
+  before saving if its changes are to reach `main` as changes.
+* Indexes, branches and schema changes of a branch (`CREATE INDEX ... VERSION b`, `ALTER TABLE ... VERSION
+  b`) are statements of `load.sql`; repeat them there, before the `COPY` of the branch.
+* Settings (`SET`), the transaction blocks of `pgserver` and the history of merged and dropped branches.
 
 ## TardisDB
 

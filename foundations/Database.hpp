@@ -103,6 +103,8 @@ private:
     unsigned _availableCount = 0;
     unsigned _columnCount = 0;
     std::unique_ptr<Vector> _data;
+
+    friend class Snapshot;
 };
 
 //-----------------------------------------------------------------------------
@@ -186,6 +188,8 @@ private:
     std::vector<uint8_t> _states;
     std::unordered_map<tid_t, std::vector<Entry>> _entries;
     size_t _branches = 0;
+
+    friend class Snapshot;
 };
 
 /// \returns Whether the branch contains the tuple; branch is an i32 value, constantBranch its value
@@ -274,6 +278,8 @@ private:
     std::vector<std::shared_ptr<const BranchIndex>> _sources;
     bool _inherited = false;
     mutable std::shared_mutex _latch; // exclusive for add(), shared for lookups (also from children)
+
+    friend class Snapshot;
 };
 
 /// AbstractTable is a base class which provides an interface to lookup columns at runtime
@@ -390,6 +396,8 @@ public:
     std::vector<std::shared_ptr<BranchIndex>> _indexes;
 
 private:
+    friend class Snapshot;
+
     Database & _db;
 
     std::vector<std::string> _primaryKey;
@@ -518,6 +526,8 @@ public:
     branch_id_t getLargestBranchId() const;
 
 private:
+    friend class Snapshot;
+
     std::unordered_map<std::string, std::unique_ptr<Table>> _tables;
 
 public:
