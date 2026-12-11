@@ -1,4 +1,7 @@
 #include "foundations/Parallel.hpp"
+#if BUFFER_MANAGEMENT
+#include "foundations/BufferManager.hpp"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -114,13 +117,22 @@ void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function
         try {
             for (size_t m = next.fetch_add(1, std::memory_order_relaxed); m < total && !failed; m = next.fetch_add(1, std::memory_order_relaxed)) {
                 const size_t begin = (m % perPosition) * size;
+#if BUFFER_MANAGEMENT
+                Buffer::Epoch::Guard epoch;
+#endif
                 function(begin, std::min(tuples, begin + size), worker, m / perPosition);
             }
         } catch (...) {
             if (!failed.exchange(true)) failure = std::current_exception();
         }
     };
-    workerPool().run(std::max<size_t>(1, std::min(workers, total)), work); // no more workers than morsels
+    {
+#if BUFFER_MANAGEMENT
+        // the thread holds no frame while it hands out morsels, unless a scan runs this one
+        Buffer::Epoch::Pause pause;
+#endif
+        workerPool().run(std::max<size_t>(1, std::min(workers, total)), work); // no more workers than morsels
+    }
     if (failure) std::rethrow_exception(failure);
 }
 
@@ -133,13 +145,21 @@ void runTasks(size_t workers, size_t tasks, const std::function<void(size_t task
     std::function<void(size_t)> work = [&](size_t worker) {
         try {
             for (size_t t = next.fetch_add(1, std::memory_order_relaxed); t < tasks && !failed; t = next.fetch_add(1, std::memory_order_relaxed)) {
+#if BUFFER_MANAGEMENT
+                Buffer::Epoch::Guard epoch;
+#endif
                 task(t, worker);
             }
         } catch (...) {
             if (!failed.exchange(true)) failure = std::current_exception();
         }
     };
-    workerPool().run(std::max<size_t>(1, std::min(workers, tasks)), work);
+    {
+#if BUFFER_MANAGEMENT
+        Buffer::Epoch::Pause pause;
+#endif
+        workerPool().run(std::max<size_t>(1, std::min(workers, tasks)), work);
+    }
     if (failure) std::rethrow_exception(failure);
 }
 

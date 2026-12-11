@@ -13,6 +13,7 @@ set(ENABLE_PERFBENCHMARKING false)
 option(INTERVAL_VISIBILITY "decide version visibility with interval labels of branch identifiers instead of the lineage map" OFF)
 option(COMPILED_LINEAGE "without INTERVAL_VISIBILITY: compile the lineage test into the scans (one array lookup per version, with the same in-place fast path as the labels)" OFF)
 option(LAZY_MEMBERSHIP "keep the membership of a branch as its changes against its parent instead of one bitmap column per branch" OFF)
+option(BUFFER_MANAGEMENT "keep the values of the columns in pages of a buffer manager with pointer swizzling, spilled to a file (budget: TARDISDB_BUFFER_POOL)" OFF)
 
 ### common flags
 # TODO add -Wall -Wextra
@@ -201,6 +202,9 @@ endif(COMPILED_LINEAGE)
 if(LAZY_MEMBERSHIP)
 	target_compile_definitions(dblib PUBLIC -D LAZY_MEMBERSHIP=1)
 endif(LAZY_MEMBERSHIP)
+if(BUFFER_MANAGEMENT)
+	target_compile_definitions(dblib PUBLIC -D BUFFER_MANAGEMENT=1)
+endif(BUFFER_MANAGEMENT)
 target_link_libraries(dblib sqlparser)
 
 ### benchmarks

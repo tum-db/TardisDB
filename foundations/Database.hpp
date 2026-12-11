@@ -20,6 +20,9 @@ namespace Native { namespace Sql { class Value; } }
 
 #include "sql/SqlType.hpp"
 #include "Vector.hpp"
+#if BUFFER_MANAGEMENT
+#include "BufferManager.hpp"
+#endif
 
 //#include "foundations/version_management.hpp"
 
@@ -39,12 +42,19 @@ using tid_t = size_t;
 using cg_tid_t = cg_size_t;
 constexpr tid_t invalid_tid = std::numeric_limits<tid_t>::max();
 
+/// the values in place of a column: in pages of the buffer manager (BUFFER_MANAGEMENT), or in one array
+#if BUFFER_MANAGEMENT
+using ColumnStorage = PagedColumn;
+#else
+using ColumnStorage = Vector;
+#endif
+
 //-----------------------------------------------------------------------------
 // ColumnInformation
 
 /// ColumnInformation contains the column pointer and a description about the column type
 struct ColumnInformation {
-    Vector * column;
+    ColumnStorage * column;
     std::string columnName;
     Sql::SqlType type;
 
@@ -196,6 +206,15 @@ private:
 /// if known at compile time
 cg_bool_t genMembershipTest(BranchMembership & membership, cg_tid_t tid, llvm::Value * branch,
                             branch_id_t constantBranch = invalid_branch_id);
+
+/// \returns The address of the value in place of the column at the i64 \p tid, compiled
+llvm::Value * genInPlaceElemPtr(ci_p_t ci, llvm::Value * tid);
+
+/// Compile the bookkeeping of the buffer manager for a loop over tuples (Buffer::Epoch); nothing without BUFFER_MANAGEMENT
+void genScanLoopBegin();
+void genScanLoopEnd();
+/// in the body of the loop, at the i64 position \p position, before the tuple is read
+void genScanLoopRefresh(llvm::Value * position);
 
 //-----------------------------------------------------------------------------
 // Table
@@ -372,8 +391,11 @@ public:
 
     std::unique_ptr<ColumnInformation> &getTIDColumnInformation() { return _tidColumn; }
 
-    const Vector & getColumn(size_t idx) const;
-    const Vector & getColumn(const std::string & columnName) const;
+    const ColumnStorage & getColumn(size_t idx) const;
+    const ColumnStorage & getColumn(const std::string & columnName) const;
+
+    /// \returns The column at the position, to write its values (mutableAt(), which marks pages dirty)
+    ColumnStorage & getColumnForWrite(size_t idx);
 
     /// The count of SQL columns of all branches
     size_t getColumnCount() const;
@@ -405,7 +427,7 @@ private:
     std::vector<size_t> _baseSchema; // the columns of CREATE TABLE
     std::unordered_map<branch_id_t, std::vector<size_t>> _schemas; // per branch that differs from _baseSchema
     std::vector<
-        std::pair<std::unique_ptr<ColumnInformation>, std::unique_ptr<Vector>>
+        std::pair<std::unique_ptr<ColumnInformation>, std::unique_ptr<ColumnStorage>>
         > _columns;
 
     BranchMembership _membership;

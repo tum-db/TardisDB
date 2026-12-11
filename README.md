@@ -34,6 +34,10 @@ The paper compares four builds, selected by CMake options:
 | clineage | `-DINTERVAL_VISIBILITY=OFF -DCOMPILED_LINEAGE=ON` | the lineage compiled into the scans |
 | lazy | `-DINTERVAL_VISIBILITY=ON -DLAZY_MEMBERSHIP=ON` | interval labels with lazy membership |
 
+With any of them, `-DBUFFER_MANAGEMENT=ON` keeps the values of the columns in 64 KiB pages of a buffer
+manager with pointer swizzling, spilled to a file beyond the budget `TARDISDB_BUFFER_POOL` (e.g. `4G`);
+see `benchmark/branch-native/NOTES.md`.
+
 A first measurement, the scan of the leaf of a branch chain over its depth:
 
 ```

@@ -58,7 +58,7 @@ BranchDiff::BranchDiff(const logical_operator_t & logicalOperator, std::vector<E
         ci_p_t ci = getColumnInformation(iu);
         size_t index = ci->index;
         llvm::Type * columnTy = llvm::ArrayType::get(toLLVMTy(ci->type), _table.size());
-        llvm::Value * columnPtr = createPointerValue(ci->column->front(), columnTy);
+        llvm::Value * columnPtr = nullptr; // the values in place: genInPlaceElemPtr()
         _columns.emplace_back(iu, ci, index, columnTy, columnPtr);
     }
 }
@@ -98,10 +98,12 @@ void BranchDiff::produce()
     llvm::Value * entries = _codeGen->CreateCall(entriesFunc, {statePtr});
     llvm::Value * names = cg_ptr8_t::fromRawPointer(state.names.data()).getValue();
 
+    genScanLoopBegin();
     LoopGen entryLoop(funcGen, _codeGen->CreateICmpULT(cg_size_t(0ul).getValue(), count), {{"entry", cg_size_t(0ul)}});
     cg_size_t entry(entryLoop.getLoopVar(0));
     {
         LoopBodyGen bodyGen(entryLoop);
+        genScanLoopRefresh(entry.getValue());
         llvm::Value * entryPtr = _codeGen->CreateGEP(i8Ty, entries, _codeGen->CreateMul(entry.getValue(), cg_size_t(sizeof(DiffEntry)).getValue()));
         auto field = [&](size_t offset, llvm::Type * type) {
             llvm::Value * ptr = _codeGen->CreateGEP(i8Ty, entryPtr, cg_size_t(offset).getValue());
@@ -132,6 +134,7 @@ void BranchDiff::produce()
     }
     cg_size_t nextEntry = entry + 1ul;
     entryLoop.loopDone(_codeGen->CreateICmpULT(nextEntry.getValue(), count), {nextEntry});
+    genScanLoopEnd();
 }
 
 iu_value_mapping_t BranchDiff::genLoad(cg_tid_t tid, llvm::Value * tuplePtr)
@@ -141,8 +144,7 @@ iu_value_mapping_t BranchDiff::genLoad(cg_tid_t tid, llvm::Value * tuplePtr)
     // the column at a position, in place or in the version; a converted column converts the versions without a value
     auto elemPtrOf = [&](size_t column) -> llvm::Value * {
         ci_p_t of = _table.getCI(column);
-        llvm::Type * ofTy = llvm::ArrayType::get(toLLVMTy(of->type), _table.size());
-        llvm::Value * inPlace = _codeGen->CreateGEP(ofTy, createPointerValue(of->column->front(), ofTy), {cg_size_t(0ul), tid});
+        llvm::Value * inPlace = genInPlaceElemPtr(of, tid.getValue());
         return _codeGen->CreateSelect(isInPlace, inPlace, genVersionAttributePtr(_table, tuplePtr, column));
     };
     for (auto & [iu, ci, index, columnTy, columnPtr] : _columns) {

@@ -458,7 +458,14 @@ void Snapshot::storeTable(Writer & out, const Table & table)
         if (holdsPointer(ci->type) || hasLength(ci->type)) {
             for (size_t row = 0; row < rows; ++row) slots.emplace_back(row * size, ci->type);
         }
+#if BUFFER_MANAGEMENT
+        // the pages of the column, one after the other
+        std::vector<uint8_t> values(rows * size);
+        vec->copyOut(0, rows, values.data());
+        if (rows > 0) storeWithPayloads(out, values.data(), rows * size, slots, Layout({ci->type}).gaps(size), size);
+#else
         if (rows > 0) storeWithPayloads(out, static_cast<const uint8_t *>(vec->front()), rows * size, slots, Layout({ci->type}).gaps(size), size);
+#endif
     }
 
     // the membership, of either kind
@@ -585,7 +592,7 @@ void Snapshot::loadTable(Reader & in, Table & table)
             name = in.string();
             column = in.u64();
         }
-        auto vec = std::make_unique<Vector>(getValueSize(ci->type));
+        auto vec = std::make_unique<ColumnStorage>(getValueSize(ci->type));
         ci->column = vec.get();
         table._columns.emplace_back(std::move(ci), std::move(vec));
     }
@@ -604,10 +611,21 @@ void Snapshot::loadTable(Reader & in, Table & table)
     const uint64_t rows = in.u64();
     table.reserveRows(std::max<size_t>(rows, 1024));
     for (auto & [ci, vec] : table._columns) {
+#if BUFFER_MANAGEMENT
+        // read into one array, then into the pages
+        std::vector<uint8_t> values(rows * vec->getElementSize());
+        if (rows > 0) in.bytes(values.data(), values.size());
+        if (holdsPointer(ci->type)) {
+            for (uint64_t row = 0; row < rows; ++row) loadValue(in, values.data() + row * vec->getElementSize(), ci->type);
+        }
+        for (uint64_t row = 0; row < rows; ++row) vec->reserve_back();
+        vec->copyIn(0, rows, values.data());
+#else
         for (uint64_t row = 0; row < rows; ++row) vec->reserve_back();
         if (rows > 0) in.bytes(vec->front(), rows * vec->getElementSize());
         if (!holdsPointer(ci->type)) continue;
         for (uint64_t row = 0; row < rows; ++row) loadValue(in, static_cast<uint8_t *>(vec->at(row)), ci->type);
+#endif
     }
     table._appended = rows;
     table._published.store(rows, std::memory_order_release);

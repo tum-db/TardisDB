@@ -34,7 +34,7 @@ Vector::~Vector()
     std::free(_array);
 }
 
-void Vector::push_back(void * ptr)
+void Vector::push_back(const void * ptr)
 {
     void * elemAddr = reserve_back();
     std::memcpy(elemAddr, ptr, _elementSize);

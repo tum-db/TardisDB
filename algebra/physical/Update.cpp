@@ -46,7 +46,7 @@ namespace Algebra {
                 size_t tableSize = table.size();
                 llvm::Type * elemTy = toLLVMTy(storedSqlType);
                 llvm::Type * columnTy = llvm::ArrayType::get(elemTy, tableSize);
-                llvm::Value * columnPtr = createPointerValue(ci->column->front(), columnTy);
+                llvm::Value * columnPtr = nullptr; // the values in place: genInPlaceElemPtr()
                 size_t columnIndex = ci->index;
 
                 columns.emplace_back(ci, columnTy, columnPtr, columnIndex, std::move(sqlValue));

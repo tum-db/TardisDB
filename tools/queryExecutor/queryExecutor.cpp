@@ -122,6 +122,9 @@ namespace QueryExecutor {
 
 
         const auto query_start = std::chrono::high_resolution_clock::now();
+#if BUFFER_MANAGEMENT
+        Buffer::Epoch::Scope epochs;
+#endif
         llvm::GenericValue returnValue = ee->runFunction(queryFunc, args);
         const auto queryDuration = std::chrono::high_resolution_clock::now() - query_start;
         runTimes().compilation += std::chrono::duration<double, std::milli>(query_start - optimisationStart).count();
@@ -174,6 +177,9 @@ namespace QueryExecutor {
         long timeAcc = 0;
         for (unsigned i = 0; i < runs; ++i) {
             const auto query_start = std::chrono::high_resolution_clock::now();
+#if BUFFER_MANAGEMENT
+            Buffer::Epoch::Scope epochs;
+#endif
             ee->runFunction(queryFunc, args);
             const auto queryDuration = std::chrono::high_resolution_clock::now() - query_start;
 

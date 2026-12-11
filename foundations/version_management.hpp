@@ -305,11 +305,11 @@ std::unique_ptr<Native::Sql::SqlTuple> get_current_master(tid_t tid, Table & tab
 
 template<typename RegisterType>
 struct ScanItem {
-    const Vector & column;
+    const ColumnStorage & column;
     size_t offset;
     RegisterType reg;
 
-    ScanItem(const Vector & column, size_t offset)
+    ScanItem(const ColumnStorage & column, size_t offset)
         : column(column)
         , offset(offset)
     { }

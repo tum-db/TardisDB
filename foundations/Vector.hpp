@@ -21,7 +21,7 @@ public:
 
     size_type getElementSize() const { return _elementSize; }
 
-    void push_back(void * ptr);
+    void push_back(const void * ptr);
 
     void * reserve_back();
 
@@ -37,6 +37,10 @@ public:
 
     void * at(size_type index);
     const void * at(size_type index) const;
+
+    /// as at(), the interface of PagedColumn for writes
+    void * mutableAt(size_type index) { return at(index); }
+    void * mutableBack() { return back(); }
 
     void * front();
     const void * front() const;

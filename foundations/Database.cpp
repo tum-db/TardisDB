@@ -339,6 +339,38 @@ static size_t branch_membership_contains_label(void * membership, size_t tid, ui
 }
 #endif
 
+llvm::Value * genInPlaceElemPtr(ci_p_t ci, llvm::Value * tid)
+{
+    llvm::Type * elemTy = Sql::toLLVMTy(ci->type);
+#if BUFFER_MANAGEMENT
+    return Buffer::genElemPtr(*ci->column, elemTy, tid);
+#else
+    // the array does not move while the query runs (Table::capacity())
+    return getThreadLocalCodeGen()->CreateGEP(elemTy, createPointerValue(ci->column->front(), elemTy), tid);
+#endif
+}
+
+void genScanLoopBegin()
+{
+#if BUFFER_MANAGEMENT
+    Buffer::genScanBegin();
+#endif
+}
+
+void genScanLoopEnd()
+{
+#if BUFFER_MANAGEMENT
+    Buffer::genScanEnd();
+#endif
+}
+
+void genScanLoopRefresh([[maybe_unused]] llvm::Value * position)
+{
+#if BUFFER_MANAGEMENT
+    Buffer::genScanRefresh(position);
+#endif
+}
+
 cg_bool_t genMembershipTest(BranchMembership & membership, cg_tid_t tid, llvm::Value * branch, branch_id_t constantBranch)
 {
 #if LAZY_MEMBERSHIP
@@ -612,7 +644,7 @@ void Table::addColumn(const std::string & columnName, Sql::SqlType type)
     size_t valueSize = getValueSize(type);
 
     // set-up column
-    auto column = std::make_unique<Vector>(valueSize);
+    auto column = std::make_unique<ColumnStorage>(valueSize);
     column->reserve(_capacity);
     auto ci = std::make_unique<ColumnInformation>();
     ci->column = column.get();
@@ -645,10 +677,10 @@ size_t Table::addBranchColumn(branch_id_t branch, const std::string & columnName
         throw InvalidOperationException("the default of a column added to a branch has the size of its values");
     }
 
-    auto column = std::make_unique<Vector>(valueSize);
+    auto column = std::make_unique<ColumnStorage>(valueSize);
     column->reserve(_capacity);
     for (size_t row = 0; row < _appended; ++row) {
-        std::memcpy(column->reserve_back(), defaultValue.data(), valueSize);
+        column->push_back(defaultValue.data());
     }
     auto ci = std::make_unique<ColumnInformation>();
     ci->column = column.get();
@@ -839,11 +871,15 @@ ci_p_t Table::getCI(size_t idx) const
     return _columns.at(idx).first.get();
 }
 
-const Vector & Table::getColumn(size_t idx) const {
+const ColumnStorage & Table::getColumn(size_t idx) const {
     return *_columns.at(idx).second;
 }
 
-const Vector & Table::getColumn(const std::string & columnName) const
+ColumnStorage & Table::getColumnForWrite(size_t idx) {
+    return *_columns.at(idx).second;
+}
+
+const ColumnStorage & Table::getColumn(const std::string & columnName) const
 {
 //    return *_columns.at(columnName).second;
     auto idx = _columnsByName.at(columnName);

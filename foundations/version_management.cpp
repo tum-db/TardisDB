@@ -169,9 +169,12 @@ static tid_t append_tuple(Table & table, branch_id_t branch, Store && store) {
     }
 
     // store tuple
+#if BUFFER_MANAGEMENT
+    Buffer::Epoch::Guard epoch;
+#endif
     table.appendRow(branch);
     for (size_t column = 0, columns = table.getColumnCount(); column < columns; ++column) {
-        store(column, const_cast<void *>(table.getColumn(column).back()));
+        store(column, table.getColumnForWrite(column).mutableBack());
     }
     return tid;
 }
@@ -230,12 +233,19 @@ void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, 
         for (auto & [reader, versions] : table._versionMaps) versions.insert(versions.end(), count, reader == branch ? 0 : 1);
     }
     const size_t columns = table.getColumnCount();
+#if BUFFER_MANAGEMENT
+    Buffer::Epoch::Guard epoch;
+#endif
     for (size_t r = 0; r < count; ++r) {
         table.appendRow(branch);
         const uint8_t * row = rows + r * rowSize;
         for (size_t column = 0; column < columns; ++column) {
-            std::memcpy(const_cast<void *>(table.getColumn(column).back()), row + offsets[column], table.getColumn(column).getElementSize());
+            ColumnStorage & storage = table.getColumnForWrite(column);
+            std::memcpy(storage.mutableBack(), row + offsets[column], storage.getElementSize());
         }
+#if BUFFER_MANAGEMENT
+        Buffer::Epoch::refreshOutermost();
+#endif
         if (!unversioned) record_write(table, branch, first + r);
     }
     table.publishRows();
@@ -258,6 +268,9 @@ VersionEntry * get_version_entry(tid_t tid, Table & table) {
 std::unique_ptr<Native::Sql::SqlTuple> get_current_master(tid_t tid, Table & table) {
     std::vector<Native::Sql::value_op_t> values;
     auto tuple_type = table.getTupleType();
+#if BUFFER_MANAGEMENT
+    Buffer::Epoch::Guard epoch;
+#endif
     for (size_t i = 0; i < tuple_type.size(); ++i) {
         const void * ptr = table.getColumn(i).at(tid);
         values.push_back(Native::Sql::Value::load(ptr, tuple_type[i]));
@@ -267,8 +280,11 @@ std::unique_ptr<Native::Sql::SqlTuple> get_current_master(tid_t tid, Table & tab
 
 static void update_master(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table) {
     size_t column_idx = 0;
+#if BUFFER_MANAGEMENT
+    Buffer::Epoch::Guard epoch;
+#endif
     for (auto & value : tuple.values) {
-        void * ptr = const_cast<void *>(table.getColumn(column_idx).at(tid));
+        void * ptr = table.getColumnForWrite(column_idx).mutableAt(tid);
         value->store(ptr);
         column_idx += 1;
     }

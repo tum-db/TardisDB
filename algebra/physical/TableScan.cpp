@@ -74,7 +74,7 @@ TableScan::TableScan(const logical_operator_t & logicalOperator, Table & table, 
         size_t tableSize = table.size();
         llvm::Type * elemTy = toLLVMTy(storedSqlType);
         llvm::Type * columnTy = llvm::ArrayType::get(elemTy, tableSize);
-        llvm::Value * columnPtr = createPointerValue(ci->column->front(), columnTy);
+        llvm::Value * columnPtr = nullptr; // the values in place: genInPlaceElemPtr()
         size_t columnIndex = ci->index;
 
         columns.emplace_back(ci, columnTy, columnPtr, columnIndex, nullptr);
@@ -108,6 +108,7 @@ void TableScan::produce()
     }
 
     // iterate over all tuples
+    genScanLoopBegin();
 #ifdef __APPLE__
     LoopGen scanLoop(funcGen, {{"index", cg_size_t(0ull)}});
 #else
@@ -116,6 +117,7 @@ void TableScan::produce()
     cg_size_t tid(scanLoop.getLoopVar(0));
     {
         LoopBodyGen bodyGen(scanLoop);
+        genScanLoopRefresh(tid.getValue());
 
         IfGen visibilityCheck(isVisible(tid, branchId));
         {
@@ -125,6 +127,7 @@ void TableScan::produce()
     }
     cg_size_t nextIndex = tid + 1ul;
     scanLoop.loopDone(nextIndex < tableSize, {nextIndex});
+    genScanLoopEnd();
 }
 
 
@@ -176,7 +179,7 @@ void TableScan::produce(cg_tid_t tid, branch_id_t branchId) {
                     if (index == ci->index) return elemPtr;
                     ci_p_t other = table.getCI(index);
                     llvm::Type * otherTy = llvm::ArrayType::get(toLLVMTy(other->type), table.size());
-                    column_t read(other, otherTy, createPointerValue(other->column->front(), otherTy), index, nullptr);
+                    column_t read(other, otherTy, nullptr, index, nullptr);
                     return branchId != master_branch_id ? getBranchElemPtr(tid, read, resultPtr, ptrIsNotNull) : getMasterElemPtr(tid, read);
                 });
             } else {
@@ -197,12 +200,7 @@ void TableScan::produce(cg_tid_t tid, branch_id_t branchId) {
 }
 
 llvm::Value *TableScan::getMasterElemPtr(cg_tid_t &tid, column_t &column) {
-#ifdef __APPLE__
-    llvm::Value * elemPtr = _codeGen->CreateGEP(std::get<1>(column), std::get<2>(column), { cg_size_t(0ull), tid });
-#else
-    llvm::Value * elemPtr = _codeGen->CreateGEP(std::get<1>(column), std::get<2>(column), { cg_size_t(0ul), tid });
-#endif
-    return elemPtr;
+    return genInPlaceElemPtr(std::get<0>(column), tid.getValue());
 }
 
 llvm::Value *TableScan::getBranchElemPtr(cg_tid_t &tid, column_t &column, cg_voidptr_t &resultPtr, cg_bool_t &ptrIsNotNull) {
@@ -231,10 +229,12 @@ void TableScan::produceCandidates(llvm::Value * count, llvm::Value * tids)
 {
     auto & funcGen = _codeGen.getCurrentFunctionGen();
     llvm::Type * i64Ty = llvm::Type::getInt64Ty(_codeGen.getLLVMContext());
+    genScanLoopBegin();
     LoopGen loop(funcGen, _codeGen->CreateICmpULT(cg_size_t(0ul).getValue(), count), {{"candidate", cg_size_t(0ul)}});
     cg_size_t candidate(loop.getLoopVar(0));
     {
         LoopBodyGen bodyGen(loop);
+        genScanLoopRefresh(candidate.getValue());
         cg_tid_t tid(_codeGen->CreateLoad(i64Ty, _codeGen->CreateGEP(i64Ty, tids, candidate.getValue())));
         IfGen visibilityCheck(isVisible(tid, branchId));
         {
@@ -244,6 +244,7 @@ void TableScan::produceCandidates(llvm::Value * count, llvm::Value * tids)
     }
     cg_size_t next = candidate + 1ul;
     loop.loopDone(_codeGen->CreateICmpULT(next.getValue(), count), {next});
+    genScanLoopEnd();
 }
 
 void TableScan::produceIndexProbe(const BranchIndex & index, const std::string & key)
@@ -310,10 +311,12 @@ void TableScan::produceParallel()
         _context.parallelPipeline = true;
         llvm::Value * begin = funcGen.getArg(0);
         llvm::Value * end = funcGen.getArg(1);
+        genScanLoopBegin();
         LoopGen scanLoop(funcGen, _codeGen->CreateICmpULT(begin, end), {{"index", begin}});
         cg_size_t tid(scanLoop.getLoopVar(0));
         {
             LoopBodyGen bodyGen(scanLoop);
+            genScanLoopRefresh(tid.getValue());
             IfGen visibilityCheck(isVisible(tid, branchId));
             {
                 produce(tid, branchId);
@@ -322,6 +325,7 @@ void TableScan::produceParallel()
         }
         cg_size_t nextIndex = tid + 1ul;
         scanLoop.loopDone(_codeGen->CreateICmpULT(nextIndex.getValue(), end), {nextIndex});
+        genScanLoopEnd();
         _context.parallelPipeline = false;
         morsel = funcGen.getFunction();
     }

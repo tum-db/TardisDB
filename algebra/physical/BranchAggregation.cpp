@@ -210,7 +210,7 @@ BranchAggregation::BranchAggregation(const logical_operator_t & logicalOperator,
         ci_p_t ci = getColumnInformation(iu);
         size_t index = ci->index;
         llvm::Type * columnTy = llvm::ArrayType::get(toLLVMTy(ci->type), _table.size());
-        llvm::Value * columnPtr = createPointerValue(ci->column->front(), columnTy);
+        llvm::Value * columnPtr = nullptr; // the values in place: genInPlaceElemPtr()
         _columns.emplace_back(iu, ci, index, columnTy, columnPtr);
     }
 }
@@ -358,10 +358,12 @@ void BranchAggregation::genSharedScan(State & state, llvm::Value * begin, llvm::
     llvm::Value * los = genWorkerBase(state.lo, state.scratchStride, i32Ty);
     llvm::Value * his = genWorkerBase(state.hi, state.scratchStride, i32Ty);
 
+    genScanLoopBegin();
     LoopGen scanLoop(funcGen, _codeGen->CreateICmpULT(begin, end), {{"index", begin}});
     cg_tid_t tid(scanLoop.getLoopVar(0));
     {
         LoopBodyGen bodyGen(scanLoop);
+        genScanLoopRefresh(tid.getValue());
 
         auto presence = genPresence(state, tid);
         llvm::Value * allPresent = presence.first;
@@ -433,6 +435,7 @@ void BranchAggregation::genSharedScan(State & state, llvm::Value * begin, llvm::
     }
     cg_size_t nextIndex = tid + 1ul;
     scanLoop.loopDone(_codeGen->CreateICmpULT(nextIndex.getValue(), end), {nextIndex});
+    genScanLoopEnd();
 }
 
 void BranchAggregation::genPerBranchScan(State & state, llvm::Value * begin, llvm::Value * end)
@@ -461,10 +464,12 @@ void BranchAggregation::genPerBranchScan(State & state, llvm::Value * begin, llv
     llvm::Value * readerLabel = _codeGen->CreateLoad(i64Ty, _codeGen->CreateGEP(i64Ty, rawPointer(state.set.labels.data(), i64Ty), _position));
 #endif
 
+    genScanLoopBegin();
     LoopGen scanLoop(funcGen, _codeGen->CreateICmpULT(begin, end), {{"index", begin}});
     cg_tid_t tid(scanLoop.getLoopVar(0));
     {
         LoopBodyGen bodyGen(scanLoop);
+        genScanLoopRefresh(tid.getValue());
         IfGen visible(genIsInBranch(tid, branch));
         {
             // as in TableScan: main reads in place; a branch reads in place if the in-place
@@ -519,6 +524,7 @@ void BranchAggregation::genPerBranchScan(State & state, llvm::Value * begin, llv
     }
     cg_size_t nextIndex = tid + 1ul;
     scanLoop.loopDone(_codeGen->CreateICmpULT(nextIndex.getValue(), end), {nextIndex});
+    genScanLoopEnd();
 }
 
 void BranchAggregation::genOutput(State & state)
@@ -660,8 +666,7 @@ iu_value_mapping_t BranchAggregation::genLoad(cg_tid_t tid, llvm::Value * tupleP
     // the column at a position, in place or in the version; a converted column converts the versions without a value
     auto elemPtrOf = [&](size_t column) -> llvm::Value * {
         ci_p_t of = _table.getCI(column);
-        llvm::Type * ofTy = llvm::ArrayType::get(toLLVMTy(of->type), _table.size());
-        llvm::Value * elemPtr = _codeGen->CreateGEP(ofTy, createPointerValue(of->column->front(), ofTy), {cg_size_t(0ul), tid});
+        llvm::Value * elemPtr = genInPlaceElemPtr(of, tid.getValue());
         if (tuplePtr == nullptr) return elemPtr;
         return _codeGen->CreateSelect(isInPlace, elemPtr, genVersionAttributePtr(_table, tuplePtr, column));
     };

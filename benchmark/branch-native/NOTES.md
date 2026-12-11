@@ -1386,3 +1386,46 @@ variation. Against the earlier LLVM 7 files: labels against the compiled lineage
 scan over 1024 branches 200.6 against 1523.9 ms (7.6x; before 7.3x), the leaf at depth 256 with a version
 map 3.55 against 9.59 ms (before 3.51 against 9.64 ms); loops within 0 to 16 % (lineage mcts 50.4 against
 46.5 s); Dolt within noise.
+
+# Buffer management of the columns (`BUFFER_MANAGEMENT`)
+
+`-DBUFFER_MANAGEMENT=ON` (with any of the builds) keeps the values in place of every column in pages of a
+buffer manager in the style of LeanStore (`foundations/BufferManager.*`); the version chains, version
+entries, membership, head identifiers, version maps, indexes and the string pool stay in memory.
+* **Pages and swips**: a column (`PagedColumn`, which replaces `Vector` as `ColumnStorage`) is a sequence
+  of 64 KiB pages of a power of two of values (tid >> shift, tid & mask; a value of a page in a 24-byte
+  column is one of 2048, so a third of such a page stays empty). Its directory holds one swip per page:
+  the address of the frame (swizzled, low bit 0) or the page id on the spill file (low bit 1). The
+  directory is reserved with the other per-tuple arrays (`Table::capacity()`), so compiled code holds its
+  address as a constant; `genInPlaceElemPtr()` (TableScan, BranchDiff, BranchAggregation) loads the
+  swip, tests the bit and calls `bm_fault` only for an unswizzled one. Runtime writes go through
+  `getColumnForWrite(c).mutableAt(tid)`, which marks the frame dirty.
+* **Cooling stage**: when free frames run short, randomly chosen hot pages are unswizzled into a FIFO
+  (a tenth of the budget, at least 8 frames; page ids are assigned at the first cooling); an access to a
+  cooling page swizzles it back without I/O. The frame at the head of the FIFO is written if dirty and
+  reused once its epoch is over.
+* **Epochs** instead of pins or latches: a thread that may hold the address of a frame is in an epoch,
+  and a frame cooled in epoch e is reused once every such thread has entered a later one. Compiled scan
+  loops enter (outside any statement), count their nesting and move to the current epoch every 1024
+  tuples while they are the outermost scan; morsels and tasks of the workers enter per call, and the
+  thread that hands them out leaves its epoch meanwhile; runtime functions (inserts, updates, snapshot
+  copies) hold a Guard and refresh per row or page when it is the outermost. An exception out of
+  compiled code skips the end of its scan loop, so `QueryExecutor` restores the epoch state around each
+  call (`Epoch::Scope`). If no frame can be reclaimed within about 2 ms (e.g. a nested scan holds the
+  epoch), the pool takes frames beyond its budget (up to a quarter more, counted as `overcommitted`).
+* **Configuration**: `TARDISDB_BUFFER_POOL` (bytes, suffix K/M/G; default half the memory),
+  `TARDISDB_SPILL_FILE` (default an unnamed file in `TMPDIR`, with `O_DIRECT` where the file system has
+  it), `TARDISDB_BUFFER_STATS=1` prints the counters at exit. The spill file is scratch space: durability
+  stays with `\store`/`\load`; long texts keep their bytes in the string pool, the pages only the pointers.
+* **`queryExecutor`** now links `dblib`, whose public definitions (the options) it did not get before.
+* **Fixed on the way**: `storeTextGen` left the unused bytes of a short text as they were; in a fresh
+  alloca (a cast to text, e.g. a lazily converted column read by parallel workers) a set leftmost bit
+  of that garbage made the text an address (`AlterTypeTest.ConversionIsFixedAtTheChange/1` was flaky).
+
+Checks: the test suite passes without the option (263), with it (275, `PagedColumnTest`, `BufferTest`)
+and with it and `TARDISDB_BUFFER_POOL=2M` (32 frames for all tests). First measurement (lazy build, 36
+threads, 20 M tuples of 4 integers = 320 MB, execution of the last of 5 runs): `sum(b)` 8.0 ms without
+the option, 9.8 ms with a pool larger than the data, 11.5 ms with 64 MiB (20 577 faults, 19 552 reads,
+6 105 writes over the script); a selective scan of the last 5 % 5.4 / 10.5 / 53 ms. The resident size
+stays near 12 GB with the 64 MiB pool: the in-place values are the smaller part, against about 150
+bytes per tuple of version entries and bookkeeping that stay in memory.
