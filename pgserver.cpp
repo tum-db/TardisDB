@@ -4,7 +4,7 @@
 // without VERSION run. Statements outside of a transaction block autocommit; a block (BEGIN ... COMMIT)
 // is a transaction with snapshot isolation in a private branch (QueryCompiler::Transaction).
 //
-// Usage: pgserver [-h host] [-p port] [-t threads]
+// Usage: pgserver [-h host] [-p port] [-t threads] [-l snapshot], where the snapshot of \store in sql becomes the database tardisdb
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -32,6 +32,7 @@
 #include "foundations/Database.hpp"
 #include "foundations/LegacyTypes.hpp"
 #include "foundations/Parallel.hpp"
+#include "foundations/Snapshot.hpp"
 #include "foundations/exceptions.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
@@ -73,6 +74,13 @@ struct SqlError : std::runtime_error {
 class Databases {
 public:
     Databases() { _databases["tardisdb"] = std::make_shared<Database>(); }
+
+    /// Replaces the database of the name, as at startup by a snapshot
+    void put(const std::string & name, std::shared_ptr<Database> db)
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        _databases[name] = std::move(db);
+    }
 
     std::shared_ptr<Database> get(const std::string & name)
     {
@@ -723,7 +731,7 @@ private:
                 }
             }
             outcome.tag = "SET"; // other settings are accepted and have no effect
-        } else if (first == "show" && words.size() == 2 && words[1] != "databases" && words[1] != "tables" && words[1] != "branches") {
+        } else if (first == "show" && words.size() == 2 && words[1] != "databases" && words[1] != "tables" && words[1] != "branches" && words[1] != "merges") {
             std::string name = words[1];
             std::string value = isBranchSetting(name) ? _branch
                     : !QueryCompiler::getSetting(name).empty() ? QueryCompiler::getSetting(name)
@@ -745,7 +753,7 @@ private:
             if (first == "create") databases.create(name); else databases.drop(name, ifExists);
             outcome.tag = first == "create" ? "CREATE DATABASE" : "DROP DATABASE";
         } else if (first == "show" && words.size() >= 2 && (words[1] == "databases" || words[1] == "tables" ||
-                                                              words[1] == "branches" || words[1] == "columns")) {
+                                                              words[1] == "branches" || words[1] == "merges" || words[1] == "columns")) {
             catalog(outcome, words, statement);
         } else if (first == "discard" || (first == "reset" && words.size() > 1 && words[1] == "all")) {
             if (_inBlock) throw SqlError("25001", lower(trim(statement)) + " cannot run inside a transaction block");
@@ -808,12 +816,25 @@ private:
             std::sort(names.begin(), names.end());
             for (auto & name : names) outcome.rows.push_back({name});
         } else if (words[1] == "branches") {
-            outcome.columnNames = {"branch_name"};
-            outcome.columnTypes = {text};
-            std::vector<std::string> names;
-            for (auto & [name, id] : _db->_branchMapping) if (name != "main" && !_db->_branches.at(id)->transaction) names.push_back(name);
-            std::sort(names.begin(), names.end());
-            for (auto & name : names) outcome.rows.push_back({name});
+            outcome.columnNames = {"branch_name", "parent_name"};
+            outcome.columnTypes = {text, Sql::getTextTy(true)};
+            std::map<std::string, std::optional<std::string>> branches;
+            for (auto & [name, id] : _db->_branchMapping) {
+                const Branch & branch = *_db->_branches.at(id);
+                if (name == "main" || branch.transaction) continue;
+                auto parent = _db->_branches.find(branch.parent_id);
+                branches[name] = parent == _db->_branches.end() ? std::nullopt : std::optional<std::string>(parent->second->name);
+            }
+            for (auto & [name, parent] : branches) outcome.rows.push_back({name, parent});
+        } else if (words[1] == "merges") {
+            // the pairs merged so far, of branches that still exist
+            outcome.columnNames = {"source", "target"};
+            outcome.columnTypes = {text, text};
+            for (auto & [pair, bases] : _db->_mergeBases) {
+                auto source = _db->_branches.find(pair.first), target = _db->_branches.find(pair.second);
+                if (source == _db->_branches.end() || target == _db->_branches.end()) continue;
+                outcome.rows.push_back({source->second->name, target->second->name});
+            }
         } else {
             if (words.size() != 4 || words[2] != "from") throw SqlError("42601", "SHOW COLUMNS FROM table");
             std::string tableName = trim(statement.substr(statement.size() - words[3].size()));
@@ -1304,14 +1325,16 @@ int main(int argc, char ** argv)
 {
     std::string host = "127.0.0.1";
     int port = 5432;
+    std::string snapshot;
     int opt;
-    while ((opt = getopt(argc, argv, "h:p:t:")) != -1) {
+    while ((opt = getopt(argc, argv, "h:p:t:l:")) != -1) {
         switch (opt) {
             case 'h': host = optarg; break;
+            case 'l': snapshot = optarg; break;
             case 'p': port = atoi(optarg); break;
             case 't': Parallel::threads = std::max(1, atoi(optarg)); break;
             default:
-                std::cerr << "usage: " << argv[0] << " [-h host] [-p port] [-t threads]" << std::endl;
+                std::cerr << "usage: " << argv[0] << " [-h host] [-p port] [-t threads] [-l snapshot]" << std::endl;
                 return 1;
         }
     }
@@ -1319,6 +1342,16 @@ int main(int argc, char ** argv)
     llvm::InitializeNativeTarget();
     llvm::InitializeNativeTargetAsmPrinter();
     llvm::InitializeNativeTargetAsmParser();
+    if (!snapshot.empty()) {
+        // the snapshot of \store in sql becomes the database tardisdb
+        try {
+            databases.put("tardisdb", std::shared_ptr<Database>(Snapshot::load(snapshot)));
+        } catch (const std::exception & e) {
+            std::cerr << "pgserver: " << e.what() << std::endl;
+            return 1;
+        }
+        std::cerr << "pgserver: loaded " << snapshot << " as the database tardisdb" << std::endl;
+    }
 
     int listener = ::socket(AF_INET, SOCK_STREAM, 0);
     int yes = 1;

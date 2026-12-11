@@ -167,6 +167,7 @@ For example, natively on 8 cores:
 | `experiments.sh` | reruns those experiments natively with LLVM 18, eager and lazy membership |
 | `asis/` | the measurements of unmodified TardisDB (commit `9edb4a4`) |
 | `visbench.cpp` | standalone comparison of the lineage-map test and interval labels |
+| `web/` | the [web interface](#web-interface): `server.py` and the page `index.html` |
 | `AGENTIC_BENCHMARK.md` | design of the agentic benchmark (`branchBench --mode=agentic`) |
 | `NOTES.md` | what changed in TardisDB for each experiment, how it was checked, what it measured |
 
@@ -296,10 +297,57 @@ database](#saving-and-reloading-a-database)). `schemas/` holds the schemas of TP
 
 `pgserver` answers psql's `\d`, `\dt`, `\d table` (the columns of the session's branch), `\l` and
 `\dn`, which query `pg_catalog`; TardisDB has no `pg_catalog`, so other backslash commands of psql
-fail. `SHOW TABLES`, `SHOW COLUMNS FROM table`, `SHOW BRANCHES` and `SHOW DATABASES` list the catalog
-in any client. The `Dockerfile` at the top builds `pgserver` with LLVM 18 and starts it on port 5432
+fail. `SHOW TABLES`, `SHOW COLUMNS FROM table`, `SHOW BRANCHES` (each branch with the branch it was
+forked from), `SHOW MERGES` (the pairs of branches merged so far, source and target) and `SHOW
+DATABASES` list the catalog in any client. `pgserver -l FILE` starts with a [snapshot](#snapshots-store-and-load)
+as the database `tardisdb`. The `Dockerfile` at the top builds `pgserver` with LLVM 18 and starts it on port 5432
 (`docker build -t tardisdb .`, `docker run --rm -p 127.0.0.1:5432:5432 tardisdb`); it has no
 authentication.
+
+## Web interface
+
+`benchmark/branch-native/web/server.py` serves a page with the branch graph, an SQL editor and the
+benchmarks (Python 3, standard library only):
+
+```
+python3 benchmark/branch-native/web/server.py [--snapshot FILE] [--port 8080]
+```
+
+and open http://127.0.0.1:8080/. The script starts `build/pgserver` (on port 55432; `--connect
+--pg-port P` uses a running one instead) and relays the statements of the page to it; each browser tab
+is a session of its own. It listens on 127.0.0.1 only, since the page starts processes: from another
+machine, forward the port (`ssh -L 8080:127.0.0.1:8080 host`).
+
+**Branches & SQL.** The graph shows every branch in a lane, beside the branch it was forked from, and
+the merges as dashed arrows from source to target. The bubbles write SQL into the editor, which runs
+it with `Run` (all statements, or the selection), `Ctrl+Enter` (the statement at the cursor) or
+`Ctrl+Shift+Enter` (all). The editor highlights keywords, types, functions, strings, numbers and
+comments, the known tables, and the branches where the syntax takes one (after `VERSION`, `BRANCH`,
+`MERGE ... INTO`, `CREATE BRANCH ... FROM`, `SET branch =`); after an error it underlines the token the
+message names:
+
+| Gesture | Writes |
+|---|---|
+| click | `SELECT * FROM t VERSION b;`, with `t` the table chosen above the graph; in a statement that reads a table, sets its branch; a further click replaces the branch |
+| shift+click | `SELECT * FROM DIFF(t VERSION a, t VERSION b);`, with `a` the branch clicked before (or the session's) |
+| ctrl+drag from one bubble to another, or ctrl+hover and click | `MERGE BRANCH a INTO b ON CONFLICT KEEP SOURCE;` (or `KEEP TARGET`, or none, as chosen above the graph) |
+| right-click | `SET branch`, `CREATE BRANCH ... FROM`, merge into the parent, `DROP BRANCH` |
+
+The gestures only write the statements; nothing changes before they run.
+
+**Benchmarks.** Starts `branchBench` in a mode with its flags (smaller defaults than the paper's, on
+`taskset` cores if given) or phases of `run.sh` (natively, or in the container), one at a time, follows
+their output and stops them. **Branch tree** replays the trace of a run (`branchBench --trace=FILE
+--trace_timing`, which the page passes to its runs; also `results/paper/trace_*.sql`): the branches
+appear as their `CREATE BRANCH` statements run, with the current statement highlighted; dropped branches
+turn hollow, merges become arrows. ▶ plays the statements, the slider goes to any of them, and while a
+run writes its trace the tree grows with it. Hovering over a branch (or clicking it, to keep it) shows
+its changes up to that point, newest first, those it inherited along its path from main (highlighted),
+and the queries that read it. A run that builds several databases (one per depth, k, ...) shows each on
+its own; the layout is top-down, left to right for deep trees, or radial for wide ones. The results of `results/` and of the runs (`results-web/`; `--runs DIR`)
+are plotted: x, the y columns and a column that splits the series, with logarithmic axes. More builds
+with `--build NAME=DIR` (e.g. `--build interval=build-interval`). Queries in the SQL tab while a
+benchmark runs share the machine with it; give `pgserver` other cores with `--pg-cores`.
 
 ## SQL shell
 

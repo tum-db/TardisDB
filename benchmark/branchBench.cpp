@@ -16,7 +16,9 @@
 //           aggregates over sets of branches are checked with both strategies; --schema adds
 //           columns to branches, drops them and updates them
 //
-// Output is CSV on stdout.
+// Output is CSV on stdout. --trace=FILE writes the statements of any mode to FILE, and as comments ("-- outside SQL: ...")
+// what a mode does without SQL (loading, the updates of updateRandom, those of verify); --trace_timing ends each line with
+// the time since the start and the duration of the statement.
 
 #include <algorithm>
 #include <atomic>
@@ -74,7 +76,58 @@ DEFINE_string(clients, "1,2,4,8,16", "concurrent mode: numbers of agents");
 DEFINE_double(seconds, 3, "concurrent mode: duration of a measurement");
 DEFINE_string(latching, "branch", "concurrent mode: serial (one statement at a time) | table (latches per table) | branch (and per branch)");
 
+DEFINE_string(trace, "", "write the statements to this file, and as comments what the mode does outside of SQL");
+DEFINE_bool(trace_timing, false, "end each line of the trace with the time since the start and the duration of the statement");
+
 static void noop(Native::Sql::SqlTuple *) {}
+
+/// \returns The number of a result: an Integer or the unscaled digits of a Numeric, also when nullable (as sum and count are)
+static int64_t numberOf(Native::Sql::Value & value) {
+    if (auto * nullable = dynamic_cast<Native::Sql::NullableValue *>(&value)) {
+        if (nullable->isNull()) throw std::runtime_error("unexpected NULL in a result");
+        return numberOf(nullable->getValue());
+    }
+    if (auto * numeric = dynamic_cast<Native::Sql::Numeric *>(&value)) return numeric->value;
+    if (auto * integer = dynamic_cast<Native::Sql::Integer *>(&value)) return integer->value;
+    throw std::runtime_error("unexpected type of a result: " + Native::Sql::toString(value));
+}
+
+using Clock = std::chrono::high_resolution_clock;
+static double msSince(Clock::time_point start) {
+    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+}
+
+// trace: the statements of a run and what it does outside of SQL, flushed line by line for those who follow the file
+namespace trace {
+static std::ofstream out;
+static const Clock::time_point start = Clock::now();
+static void line(const std::string & text, double ms = -1) {
+    if (!out.is_open()) return;
+    out << text;
+    if (FLAGS_trace_timing) {
+        out << " -- at " << msSince(start) << " ms";
+        if (ms >= 0) out << ", took " << ms << " ms";
+    }
+    out << "\n" << std::flush;
+}
+static void comment(const std::string & text) { line("-- " + text); }
+static void outside(const std::string & text, double ms = -1) { if (out.is_open()) line("-- outside SQL: " + text, ms); }
+}
+
+/// compileAndExecute, traced
+static QueryCompiler::Timing execute(const std::string & statement, Database & db, void * callback = nullptr) {
+    auto begin = Clock::now();
+    auto timing = QueryCompiler::compileAndExecute(statement, db, callback);
+    trace::line(statement, msSince(begin));
+    return timing;
+}
+/// compileAndBenchmark, traced
+static QueryCompiler::BenchmarkResult benchmark(const std::string & statement, Database & db, void * callback = nullptr) {
+    auto begin = Clock::now();
+    auto result = QueryCompiler::compileAndBenchmark(statement, db, callback);
+    trace::line(statement, msSince(begin));
+    return result;
+}
 
 static std::vector<uint64_t> parseList(const std::string & s) {
     std::vector<uint64_t> out;
@@ -99,7 +152,7 @@ static Native::Sql::SqlTuple makeTuple(Table & table, uint64_t a, uint64_t b) {
 }
 
 static Table & load(Database & db, uint64_t n, uint64_t b = 0) {
-    QueryCompiler::compileAndExecute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL );", db);
+    execute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL );", db);
     Table & table = *db.getTable("t");
     QueryContext ctx(db);
     ctx.executionContext.branchId = master_branch_id;
@@ -108,6 +161,7 @@ static Table & load(Database & db, uint64_t n, uint64_t b = 0) {
         auto tuple = makeTuple(table, i, b);
         insert_tuple(tuple, table, ctx);
     }
+    trace::outside("INSERT INTO t " + std::to_string(n) + " tuples");
     return table;
 }
 
@@ -122,6 +176,7 @@ static void updateRandom(Database & db, Table & table, branch_id_t branch, uint6
         auto tuple = makeTuple(table, tid, value);
         update_tuple(tid, tuple, table, ctx);
     }
+    trace::outside("UPDATE t VERSION " + db._branches.at(branch)->name + " SET b = " + std::to_string(value) + " on " + std::to_string(count) + " random tuples");
 }
 
 // scan with a predicate that matches no tuple: bitmap test, chain walk and
@@ -129,30 +184,26 @@ static void updateRandom(Database & db, Table & table, branch_id_t branch, uint6
 static double scanMicros(Database & db, const std::string & branch) {
     const std::string query = "SELECT a FROM t VERSION " + branch + " WHERE a = 2147483000;";
     std::vector<double> times;
-    QueryCompiler::compileAndBenchmark(query, db, (void *) &noop);   // warm-up, discarded
+    benchmark(query, db, (void *) &noop);   // warm-up, discarded
     for (uint64_t r = 0; r < FLAGS_runs; ++r) {
-        auto result = QueryCompiler::compileAndBenchmark(query, db, (void *) &noop);
+        auto result = benchmark(query, db, (void *) &noop);
         times.push_back(result.executionTime);
     }
     std::sort(times.begin(), times.end());
     return times[times.size() / 2];
 }
 
-using Clock = std::chrono::high_resolution_clock;
-static double msSince(Clock::time_point start) {
-    return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
-}
-
 static void depthMode() {
     std::cout << "depth,n,frac,scan_leaf_ms,scan_main_ms,leaf_mtuples_per_s,main_mtuples_per_s,rss_mib,identifiers,relabels,version_map_ms" << std::endl;
     for (uint64_t depth : parseList(FLAGS_depths)) {
         std::mt19937_64 rng(FLAGS_seed);
+        trace::comment("database: depth " + std::to_string(depth));
         Database db;
         Table & table = load(db, FLAGS_n);
         std::string parent = "master";
         for (uint64_t i = 1; i <= depth; ++i) {
             std::string name = "b" + std::to_string(i);
-            QueryCompiler::compileAndExecute("CREATE BRANCH " + name + " FROM " + parent + ";", db);
+            execute("CREATE BRANCH " + name + " FROM " + parent + ";", db);
             branch_id_t id = db._branchMapping[name];
             updateRandom(db, table, id, FLAGS_n, FLAGS_frac, rng, i);
             updateRandom(db, table, master_branch_id, FLAGS_n, FLAGS_frac, rng, 1000000 + i);
@@ -189,7 +240,6 @@ static double membershipMiB(Database & db) {
 // n / mutations groups of random tuples. Every sum is checked against a model in which a branch is
 // the value of b per group.
 
-DEFINE_string(trace, "", "agentic mode: write the SQL statements to this file");
 DEFINE_string(memory, "", "agentic mode: write the memory after every round of beam and every snapshot and drop of bisect to this CSV file");
 
 struct Phases {
@@ -202,14 +252,13 @@ class Loop {
 public:
     Loop(uint64_t groups, uint64_t groupSize) : _groups(groups), _groupSize(groupSize) {
         _model["main"] = std::vector<int32_t>(groups, 0);
-        if (!FLAGS_trace.empty()) _trace.open(FLAGS_trace);
     }
 
     void sql(const std::string & statement, double & phase, void * callback = (void *) &noop) {
-        if (_trace) _trace << statement << "\n";
         auto start = Clock::now();
         auto result = QueryCompiler::compileAndBenchmark(statement, _db, callback);
         const double ms = msSince(start);
+        trace::line(statement, ms);
         // statements without a plan (CREATE BRANCH, DROP BRANCH, MERGE) do their work when analysed
         const bool compiled = result.translationTime > 0 || result.executionTime > 0;
         const double executed = compiled ? result.executionTime / 1000.0 : ms;
@@ -217,7 +266,7 @@ public:
         ph.compile += ms - executed;
         ++ph.statements;
     }
-    void comment(const std::string & text) { if (_trace) _trace << "-- " << text << "\n"; }
+    void comment(const std::string & text) { trace::comment(text); }
 
     void fork(const std::string & name, const std::string & parent) {
         sql("CREATE BRANCH " + name + " FROM " + parent + ";", ph.fork);
@@ -289,11 +338,11 @@ private:
     static std::map<std::string, int64_t> branchSums;
     static std::string singleBranch;
     static void collectSingle(Native::Sql::SqlTuple * tuple) {
-        branchSums[singleBranch] = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
+        branchSums[singleBranch] = numberOf(*tuple->values[0]);
     }
     static void collectGrouped(Native::Sql::SqlTuple * tuple) {
         auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
-        branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+        branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = numberOf(*tuple->values[1]);
     }
     void check(const std::string & name) {
         int64_t expected = 0;
@@ -308,13 +357,12 @@ private:
     uint64_t _groups, _groupSize;
     std::map<std::string, std::vector<int32_t>> _model;
     std::map<std::string, std::vector<int32_t>> _scores; // score per group, of the branches with the column
-    std::ofstream _trace;
 };
 std::map<std::string, int64_t> Loop::branchSums;
 std::string Loop::singleBranch;
 
 static void loadLoop(Database & db, uint64_t n, uint64_t groups, std::mt19937_64 & rng) {
-    QueryCompiler::compileAndExecute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL, g INTEGER NOT NULL );", db);
+    execute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL, g INTEGER NOT NULL );", db);
     Table & table = *db.getTable("t");
     std::vector<uint64_t> group(n);
     for (uint64_t i = 0; i < n; ++i) group[i] = i % groups;
@@ -330,6 +378,7 @@ static void loadLoop(Database & db, uint64_t n, uint64_t groups, std::mt19937_64
         Native::Sql::SqlTuple tuple(std::move(values));
         insert_tuple(tuple, table, ctx);
     }
+    trace::outside("INSERT INTO t " + std::to_string(n) + " tuples in " + std::to_string(groups) + " groups");
 }
 
 static void agenticMode() {
@@ -475,18 +524,18 @@ static void agenticMode() {
 static std::map<std::string, int64_t> branchSums;
 static void collectBranchSum(Native::Sql::SqlTuple * tuple) {
     auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
-    branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+    branchSums[std::string(reinterpret_cast<const char *>(name.second), name.first)] = numberOf(*tuple->values[1]);
 }
 static std::string singleBranch;
 static void collectSingleSum(Native::Sql::SqlTuple * tuple) {
-    branchSums[singleBranch] = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
+    branchSums[singleBranch] = numberOf(*tuple->values[0]);
 }
 
 static double queryMicros(Database & db, const std::string & query, void * callback, uint64_t runs) {
     std::vector<double> times;
-    QueryCompiler::compileAndBenchmark(query, db, callback);   // warm-up, discarded
+    benchmark(query, db, callback);   // warm-up, discarded
     for (uint64_t r = 0; r < runs; ++r) {
-        times.push_back(QueryCompiler::compileAndBenchmark(query, db, callback).executionTime);
+        times.push_back(benchmark(query, db, callback).executionTime);
     }
     std::sort(times.begin(), times.end());
     return times[times.size() / 2];
@@ -497,12 +546,13 @@ static void crossbranchMode() {
     std::cout << "k,n,frac,mainfrac,aggregates,threads,divergent_frac,separate_ms,perbranch_ms,shared_ms,rss_mib" << std::endl;
     for (uint64_t k : parseList(FLAGS_ks)) {
         std::mt19937_64 rng(FLAGS_seed);
+        trace::comment("database: k " + std::to_string(k));
         Database db;
         Table & table = load(db, FLAGS_n, 1);
         std::vector<bool> touched(FLAGS_n, false);
         for (uint64_t i = 1; i <= k; ++i) {
             const std::string name = "c" + std::to_string(i);
-            QueryCompiler::compileAndExecute("CREATE BRANCH " + name + " FROM master;", db);
+            execute("CREATE BRANCH " + name + " FROM master;", db);
             QueryContext ctx(db);
             ctx.executionContext.branchId = db._branchMapping[name];
             db.constructBranchLineage(ctx.executionContext.branchId, ctx.executionContext);
@@ -513,6 +563,7 @@ static void crossbranchMode() {
                 update_tuple(tid, tuple, table, ctx);
                 touched[tid] = true;
             }
+            trace::outside("UPDATE t VERSION " + name + " SET b = " + std::to_string(i) + " on " + std::to_string(static_cast<uint64_t>(FLAGS_frac * FLAGS_n)) + " random tuples");
         }
         if (FLAGS_mainfrac > 0) {
             updateRandom(db, table, master_branch_id, FLAGS_n, FLAGS_mainfrac, rng, 0);
@@ -540,7 +591,7 @@ static void crossbranchMode() {
             }
         } else {
             // a single run as the reference for the shared scan
-            QueryCompiler::compileAndExecute(grouped, db, (void *) &collectBranchSum);
+            execute(grouped, db, (void *) &collectBranchSum);
             expected.swap(branchSums);
         }
         // one query, branch-shared scan
@@ -596,7 +647,7 @@ struct RefBranch {
 // scans the column of the branch: (a, column) per tuple
 static bool verifyColumn(Database & db, const RefBranch & branch, const std::string & column, const std::vector<int32_t> & values) {
     scanned.clear();
-    QueryCompiler::compileAndExecute("SELECT a, " + column + " FROM t VERSION " + branch.name + ";", db, (void *) &collect);
+    execute("SELECT a, " + column + " FROM t VERSION " + branch.name + ";", db, (void *) &collect);
     std::map<int32_t, int32_t> expected;
     for (size_t tid = 0; tid < branch.present.size(); ++tid) {
         if (branch.present[tid]) expected[static_cast<int32_t>(tid)] = values[tid];
@@ -625,11 +676,11 @@ static std::map<std::string, Aggregates> aggregated;
 static void collectAggregates(Native::Sql::SqlTuple * tuple) {
     auto name = static_cast<Native::Sql::Text &>(*tuple->values[0]).getString();
     Aggregates a;
-    a.count = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
-    a.sum = static_cast<Native::Sql::Numeric &>(*tuple->values[2]).value;
-    a.min = static_cast<Native::Sql::Integer &>(*tuple->values[3]).value;
-    a.max = static_cast<Native::Sql::Integer &>(*tuple->values[4]).value;
-    a.avg = static_cast<Native::Sql::Integer &>(*tuple->values[5]).value;
+    a.count = numberOf(*tuple->values[1]);
+    a.sum = numberOf(*tuple->values[2]);
+    a.min = numberOf(*tuple->values[3]);
+    a.max = numberOf(*tuple->values[4]);
+    a.avg = numberOf(*tuple->values[5]);
     if (!aggregated.emplace(std::string(reinterpret_cast<const char *>(name.second), name.first), a).second) {
         throw std::runtime_error("branch returned twice");
     }
@@ -638,8 +689,8 @@ static void collectAggregates(Native::Sql::SqlTuple * tuple) {
 // SELECT count(*), sum(b) FROM t VERSION x
 static void collectSingle(Native::Sql::SqlTuple * tuple) {
     Aggregates a;
-    a.count = static_cast<Native::Sql::Numeric &>(*tuple->values[0]).value;
-    a.sum = static_cast<Native::Sql::Numeric &>(*tuple->values[1]).value;
+    a.count = numberOf(*tuple->values[0]);
+    a.sum = numberOf(*tuple->values[1]);
     if (!aggregated.emplace("", a).second) throw std::runtime_error("more than one group");
 }
 
@@ -708,7 +759,7 @@ static bool verifyCrossBranch(Database & db, std::vector<RefBranch> & ref, std::
         const char * label = (strategy == Strategy::Shared) ? "shared" : "per branch";
         for (auto & c : cases) {
             aggregated.clear();
-            QueryCompiler::compileAndExecute("SELECT branch, count(*), sum(b), min(b), max(b), avg(b) FROM t VERSION " + c.version +
+            execute("SELECT branch, count(*), sum(b), min(b), max(b), avg(b) FROM t VERSION " + c.version +
                                              c.where + " GROUP BY branch;", db, (void *) &collectAggregates);
             auto expected = expectAggregates(ref, c.branches, c.onlyA);
             if (aggregated != expected) {
@@ -722,7 +773,7 @@ static bool verifyCrossBranch(Database & db, std::vector<RefBranch> & ref, std::
         // one branch without GROUP BY
         const size_t bi = rng() % ref.size();
         aggregated.clear();
-        QueryCompiler::compileAndExecute("SELECT count(*), sum(b) FROM t VERSION " + ref[bi].name + ";", db, (void *) &collectSingle);
+        execute("SELECT count(*), sum(b) FROM t VERSION " + ref[bi].name + ";", db, (void *) &collectSingle);
         auto expected = expectAggregates(ref, {bi}, -1);
         if (!expected.empty() && (aggregated.size() != 1 || aggregated[""].count != expected.begin()->second.count || aggregated[""].sum != expected.begin()->second.sum)) {
             std::cout << "MISMATCH (" << label << ") in single branch " << ref[bi].name << std::endl;
@@ -773,13 +824,13 @@ static void verifyMode() {
                 const std::string name = "c" + std::to_string(rng() % 6);
                 if (columns.count(name)) continue;
                 const int32_t defaultValue = 2 * bOffset + static_cast<int32_t>(rng() % 1000000);
-                QueryCompiler::compileAndExecute("ALTER TABLE t VERSION " + ref[bi].name + " ADD COLUMN " + name + " INTEGER DEFAULT " +
+                execute("ALTER TABLE t VERSION " + ref[bi].name + " ADD COLUMN " + name + " INTEGER DEFAULT " +
                                                  std::to_string(defaultValue) + ";", db);
                 columns[name] = {defaultValue, std::vector<int32_t>(ref[bi].present.size(), defaultValue)};
                 ++added;
             } else if (change == 2 && !columns.empty()) {
                 auto column = std::next(columns.begin(), rng() % columns.size());
-                QueryCompiler::compileAndExecute("ALTER TABLE t VERSION " + ref[bi].name + " DROP COLUMN " + column->first + ";", db);
+                execute("ALTER TABLE t VERSION " + ref[bi].name + " DROP COLUMN " + column->first + ";", db);
                 columns.erase(column);
                 ++dropped;
             } else if (change >= 3 && !columns.empty()) {
@@ -787,7 +838,7 @@ static void verifyMode() {
                 if (!ref[bi].present[tid]) continue;
                 auto column = std::next(columns.begin(), rng() % columns.size());
                 const int32_t value = 2 * bOffset + static_cast<int32_t>(rng() % 1000000);
-                QueryCompiler::compileAndExecute("UPDATE t VERSION " + ref[bi].name + " SET " + column->first + " = " + std::to_string(value) +
+                execute("UPDATE t VERSION " + ref[bi].name + " SET " + column->first + " = " + std::to_string(value) +
                                                  " WHERE a = " + std::to_string(tid) + ";", db);
                 column->second.values[tid] = value;
                 ++columnUpdates;
@@ -804,7 +855,7 @@ static void verifyMode() {
             RefBranch child = ref[bi];
             child.name = "v" + std::to_string(ref.size());
             child.parent = static_cast<int>(bi);
-            QueryCompiler::compileAndExecute("CREATE BRANCH " + child.name + " FROM " + ref[bi].name + ";", db);
+            execute("CREATE BRANCH " + child.name + " FROM " + ref[bi].name + ";", db);
             ref.push_back(std::move(child));
             ++forks;
         } else if (kind < 80 || kind >= 90) {
@@ -823,10 +874,12 @@ static void verifyMode() {
                 values[1] = Native::Sql::Value::castString(std::to_string(value), table.getCI("b")->type);
                 Native::Sql::SqlTuple tuple(std::move(values));
                 update_tuple(tid, tuple, table, ctx);
+                trace::outside("UPDATE t VERSION " + ref[bi].name + " SET b = " + std::to_string(value) + " WHERE a = " + std::to_string(tid));
                 ref[bi].b[tid] = value;
                 ++updates;
             } else {
                 delete_tuple(tid, table, ctx);
+                trace::outside("DELETE FROM t VERSION " + ref[bi].name + " WHERE a = " + std::to_string(tid));
                 ref[bi].present[tid] = false;
                 ++deletes;
             }
@@ -841,6 +894,7 @@ static void verifyMode() {
             auto tuple = complete_tuple(table, std::move(values));
             tid_t got = insert_tuple(*tuple, table, ctx);
             if (got != tid) throw std::runtime_error("unexpected tid");
+            trace::outside("INSERT INTO t VERSION " + ref[bi].name + " VALUES (" + std::to_string(tid) + ", " + std::to_string(value) + ")");
             for (auto & r : ref) {
                 r.present.push_back(false);
                 r.b.push_back(0);
@@ -869,18 +923,18 @@ static void cyclesMode() {
     std::mt19937_64 rng(FLAGS_seed);
     Database db;
     Table & table = load(db, FLAGS_n);
-    if (FLAGS_keep) QueryCompiler::compileAndExecute("CREATE BRANCH keep FROM master;", db);
+    if (FLAGS_keep) execute("CREATE BRANCH keep FROM master;", db);
     std::cout << "cycle,n,frac,gc,keep,versions,versions_mib,rss_mib,membership_mib,drop_ms,cycle_ms,scan_main_ms" << std::endl;
     double dropMs = 0, cycleMs = 0;
     uint64_t since = 0;
     for (uint64_t cycle = 1; cycle <= FLAGS_iterations; ++cycle) {
         auto start = Clock::now();
-        QueryCompiler::compileAndExecute("CREATE BRANCH c FROM master;", db);
+        execute("CREATE BRANCH c FROM master;", db);
         updateRandom(db, table, db._branchMapping["c"], FLAGS_n, FLAGS_frac, rng, rng() % 1000);
         updateRandom(db, table, master_branch_id, FLAGS_n, FLAGS_frac, rng, rng() % 1000);
         scanMicros(db, "c");
         auto drop = Clock::now();
-        QueryCompiler::compileAndExecute("DROP BRANCH c;", db);
+        execute("DROP BRANCH c;", db);
         dropMs += msSince(drop);
         cycleMs += msSince(start);
         ++since;
@@ -910,19 +964,20 @@ static void diffmergeMode() {
         for (uint64_t r = 0; r < FLAGS_runs; ++r) {
             for (int scan = 0; scan < 2; ++scan) {
                 std::mt19937_64 rng(FLAGS_seed + r);
+                trace::comment("database: divergence " + std::to_string(d) + ", run " + std::to_string(r + 1) + (scan ? ", whole table" : ""));
                 Database db;
                 Table & table = load(db, FLAGS_n);
-                QueryCompiler::compileAndExecute("CREATE BRANCH b FROM master;", db);
+                execute("CREATE BRANCH b FROM master;", db);
                 updateRandom(db, table, db._branchMapping["b"], FLAGS_n, double(d) / FLAGS_n, rng, 7);
                 updateRandom(db, table, master_branch_id, FLAGS_n, double(d) / FLAGS_n, rng, 7);
                 diff_scans_whole_table = (scan == 1);
                 diffRows = 0;
                 auto start = Clock::now();
-                QueryCompiler::compileAndExecute("SELECT * FROM DIFF(t VERSION b, t VERSION master);", db, (void *) &countDiffRow);
+                execute("SELECT * FROM DIFF(t VERSION b, t VERSION master);", db, (void *) &countDiffRow);
                 times[scan][0].push_back(msSince(start));
                 rows[scan] = diffRows;
                 start = Clock::now();
-                QueryCompiler::compileAndExecute("MERGE BRANCH b INTO master;", db);
+                execute("MERGE BRANCH b INTO master;", db);
                 times[scan][1].push_back(msSince(start));
                 diff_scans_whole_table = false;
             }
@@ -938,7 +993,7 @@ static void diffmergeMode() {
 
 // t ( a, b, g ): the n / mutations tuples with the same g form the target of an update
 static void loadGrouped(Database & db, uint64_t n, uint64_t groups) {
-    QueryCompiler::compileAndExecute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL, g INTEGER NOT NULL );", db);
+    execute("CREATE TABLE t ( a INTEGER NOT NULL, b INTEGER NOT NULL, g INTEGER NOT NULL );", db);
     Table & table = *db.getTable("t");
     QueryContext ctx(db);
     ctx.executionContext.branchId = master_branch_id;
@@ -951,6 +1006,7 @@ static void loadGrouped(Database & db, uint64_t n, uint64_t groups) {
         Native::Sql::SqlTuple tuple(std::move(values));
         insert_tuple(tuple, table, ctx);
     }
+    trace::outside("INSERT INTO t " + std::to_string(n) + " tuples in " + std::to_string(groups) + " groups");
 }
 
 // per statement: the time until it returned and the time its compiled code ran
@@ -1020,10 +1076,11 @@ static void concurrentMode() {
     std::cout << "scenario,latching,clients,threads,n,iterations_per_s,eval_ms_p50,eval_ms_p99,mutate_ms_p50,mutate_ms_p99,"
                  "eval_exec_ms_p50,mutate_exec_ms_p50,sibling_per_s" << std::endl;
     auto run = [&](const std::string & scenario, const std::string & roles) {
+        trace::comment("database: " + scenario + " (the statements of the clients are not traced)");
         Database db;
         loadGrouped(db, FLAGS_n, groups);
         for (size_t c = 0; c < roles.size(); ++c) {
-            QueryCompiler::compileAndExecute("CREATE BRANCH c" + std::to_string(c) + " FROM master;", db);
+            execute("CREATE BRANCH c" + std::to_string(c) + " FROM master;", db);
         }
         auto latencies = runClients(db, roles, groups);
         // agents: all clients; isolation: client 0 is measured, client 1 is the sibling
@@ -1065,12 +1122,12 @@ static void schemaMode() {
     std::mt19937_64 rng(FLAGS_seed);
     Database db;
     Table & table = load(db, FLAGS_n);
-    QueryCompiler::compileAndExecute("CREATE BRANCH b FROM master;", db);
+    execute("CREATE BRANCH b FROM master;", db);
     updateRandom(db, table, db._branchMapping["b"], FLAGS_n, FLAGS_frac, rng, 1);
     std::vector<double> times;
     for (uint64_t r = 0; r < FLAGS_runs; ++r) {
         auto start = Clock::now();
-        QueryCompiler::compileAndExecute("ALTER TABLE t VERSION b ADD COLUMN c" + std::to_string(r) + " INTEGER DEFAULT 0;", db);
+        execute("ALTER TABLE t VERSION b ADD COLUMN c" + std::to_string(r) + " INTEGER DEFAULT 0;", db);
         times.push_back(msSince(start));
     }
     std::sort(times.begin(), times.end());
@@ -1079,13 +1136,13 @@ static void schemaMode() {
     };
     double main = scan("master", "a"), b = scan("b", "a"), added = scan("b", "c0");
     // the tuples b updated, now with a new version that has the column
-    QueryCompiler::compileAndExecute("UPDATE t VERSION b SET c0 = 1 WHERE b = 1;", db);
+    execute("UPDATE t VERSION b SET c0 = 1 WHERE b = 1;", db);
     double updated = scan("b", "c0");
     branchSums.clear();
     singleBranch = "c0";
-    QueryCompiler::compileAndExecute("SELECT sum(c0) FROM t VERSION b;", db, (void *) &collectSingleSum);
+    execute("SELECT sum(c0) FROM t VERSION b;", db, (void *) &collectSingleSum);
     singleBranch = "b";
-    QueryCompiler::compileAndExecute("SELECT sum(b) FROM t VERSION b;", db, (void *) &collectSingleSum);
+    execute("SELECT sum(b) FROM t VERSION b;", db, (void *) &collectSingleSum);
     if (branchSums["c0"] != branchSums["b"] || branchSums["b"] == 0) throw std::runtime_error("UPDATE of the added column wrote other tuples");
     std::cout << FLAGS_n << "," << Parallel::threads << "," << FLAGS_frac << "," << times[times.size() / 2] << ","
               << main << "," << b << "," << added << "," << updated << std::endl;
@@ -1094,6 +1151,7 @@ static void schemaMode() {
 static void forkMode() {
     std::cout << "n,fork_us_median,rss_mib,membership_mib" << std::endl;
     for (uint64_t n : parseList(FLAGS_sizes)) {
+        trace::comment("database: n " + std::to_string(n));
         Database db;
         load(db, n);
         std::vector<double> times;
@@ -1101,6 +1159,7 @@ static void forkMode() {
             auto start = std::chrono::high_resolution_clock::now();
             db.createBranch("f" + std::to_string(r), master_branch_id);
             auto end = std::chrono::high_resolution_clock::now();
+            trace::outside("CREATE BRANCH f" + std::to_string(r) + " FROM master", std::chrono::duration<double, std::milli>(end - start).count());
             times.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count() / 1000.0);
         }
         std::sort(times.begin(), times.end());
@@ -1110,6 +1169,10 @@ static void forkMode() {
 
 int main(int argc, char * argv[]) {
     gflags::ParseCommandLineFlags(&argc, &argv, true);
+    if (!FLAGS_trace.empty()) {
+        trace::out.open(FLAGS_trace);
+        if (!trace::out) { std::cerr << "cannot write " << FLAGS_trace << std::endl; return 1; }
+    }
     if (FLAGS_threads > 0) Parallel::threads = FLAGS_threads;
     Parallel::morselSize = FLAGS_morsel;
     collect_garbage = overwrite_own_versions = FLAGS_gc;

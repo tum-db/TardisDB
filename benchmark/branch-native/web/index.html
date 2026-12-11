@@ -1,0 +1,1562 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>TardisDB</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f3f2ee; --surface-1: #fcfcfb; --surface-2: #ffffff;
+  --text-primary: #0b0b0b; --text-secondary: #52514e; --text-muted: #898781;
+  --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,0.12);
+  --accent: #2a78d6; --accent-soft: rgba(42,120,214,0.12);
+  --merge: #eb6834; --diff: #6250d6; --critical: #c62f2f; --good: #008300;
+  --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a; --s4: #eda100; --s5: #e87ba4; --s6: #008300; --s7: #6250d6; --s8: #e34948;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --hl-keyword: #1c5cab; --hl-type: #5a48c9; --hl-function: #8a5300; --hl-string: #a8361a; --hl-number: #00744d;
+  --hl-comment: #7a7872; --hl-table: #0d366b; --hl-branch: #b84a00; --hl-operator: #52514e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #222220;
+    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.12);
+    --accent: #3987e5; --accent-soft: rgba(57,135,229,0.18);
+    --merge: #d95926; --diff: #9085e9; --critical: #e66767; --good: #0ca30c;
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+    --hl-keyword: #6da7ec; --hl-type: #a49bf0; --hl-function: #e3b45f; --hl-string: #f08a62; --hl-number: #43c595;
+    --hl-comment: #8f8d86; --hl-table: #9ec5f4; --hl-branch: #f4a259; --hl-operator: #c3c2b7;
+  }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+body { font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--surface-0); color: var(--text-primary);
+       display: flex; flex-direction: column; }
+header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--border); background: var(--surface-1); }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+nav button { background: none; border: none; padding: 6px 12px; border-radius: 6px; color: var(--text-secondary); cursor: pointer; font: inherit; }
+nav button.active { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+#status { margin-left: auto; color: var(--text-secondary); font-size: 13px; }
+#status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 6px; }
+#status.down .dot { background: var(--critical); }
+#banner { display: none; padding: 6px 16px; background: var(--accent-soft); color: var(--text-primary); font-size: 13px; border-bottom: 1px solid var(--border); }
+main { flex: 1; min-height: 0; display: flex; }
+.tab { display: none; flex: 1; min-height: 0; gap: 12px; padding: 12px; }
+.tab.active { display: flex; }
+.panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
+.panel > .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+.panel > .bar h2 { font-size: 13px; margin: 0 6px 0 0; font-weight: 600; }
+label { color: var(--text-secondary); font-size: 13px; display: inline-flex; align-items: center; gap: 4px; }
+select, input[type=text], input[type=number] { font: inherit; font-size: 13px; padding: 3px 6px; border: 1px solid var(--border); border-radius: 5px;
+       background: var(--surface-2); color: var(--text-primary); }
+input[type=text] { width: 9em; }
+button.btn { font: inherit; font-size: 13px; padding: 4px 10px; border: 1px solid var(--border); border-radius: 5px; background: var(--surface-2);
+       color: var(--text-primary); cursor: pointer; }
+button.btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.btn:disabled { opacity: .5; cursor: default; }
+.hint { color: var(--text-muted); font-size: 12px; }
+kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 3px; padding: 0 3px; color: var(--text-secondary); }
+
+/* branches */
+#graphPanel { flex: 0 0 42%; }
+#graphWrap { position: relative; flex: 1; min-height: 0; overflow: hidden; }
+#graph { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
+#graph.panning { cursor: grabbing; }
+#graph .edge { fill: none; stroke: var(--axis); stroke-width: 2; }
+#graph .merge { fill: none; stroke: var(--merge); stroke-width: 2; stroke-dasharray: 5 4; }
+#graph .preview { fill: none; stroke: var(--merge); stroke-width: 2.5; pointer-events: none; }
+#graph .node { cursor: pointer; }
+#graph .node circle.dot { fill: var(--surface-1); stroke: var(--accent); stroke-width: 2.5; }
+#graph .node.root circle.dot { fill: var(--accent); }
+#graph .node.selected circle.ring { stroke: var(--accent); stroke-width: 2; fill: var(--accent-soft); }
+#graph .node.target circle.ring { stroke: var(--merge); stroke-width: 2.5; fill: none; }
+#graph .node.diffpeer circle.ring { stroke: var(--diff); stroke-width: 2; fill: none; stroke-dasharray: 3 2; }
+#graph .node circle.ring { fill: none; stroke: none; }
+#graph .node circle.hit { fill: transparent; }
+#graph .node text { font-size: 12px; fill: var(--text-primary); }
+#graph .node text.session { font-weight: 700; }
+#graph .node:hover circle.dot { stroke-width: 3.5; }
+#legendGestures { padding: 6px 10px; border-top: 1px solid var(--border); display: flex; flex-wrap: wrap; gap: 4px 14px; }
+#legendGestures span { color: var(--text-secondary); font-size: 12px; }
+#graphEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-muted); pointer-events: none; }
+#menu { position: fixed; display: none; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; box-shadow: 0 6px 20px rgba(0,0,0,.18);
+        padding: 4px; z-index: 10; min-width: 220px; }
+#menu div { padding: 5px 10px; border-radius: 4px; cursor: pointer; font-size: 13px; }
+#menu div:hover { background: var(--accent-soft); }
+#menu .title { color: var(--text-muted); cursor: default; font-size: 12px; }
+#menu .title:hover { background: none; }
+
+/* SQL */
+#sqlPanel { flex: 1; }
+/* the editor: a transparent textarea over the highlighted copy of its text, both with the same metrics */
+#editorWrap { position: relative; flex: none; border-bottom: 1px solid var(--border); background: var(--surface-2); }
+#editor, #highlight { margin: 0; padding: 10px; border: none; font: 13px/1.5 var(--mono); tab-size: 4;
+              white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; overflow-y: scroll; letter-spacing: normal; }
+#editor { position: relative; display: block; width: 100%; height: 260px; min-height: 80px; resize: vertical; background: transparent; color: transparent; caret-color: var(--text-primary); outline: none; z-index: 1; }
+#editor::placeholder { color: var(--text-muted); }
+#editor::selection { background: var(--accent-soft); color: transparent; }
+#highlight { position: absolute; inset: 0; color: var(--text-primary); pointer-events: none; overflow-y: scroll; scrollbar-color: transparent transparent; }
+#highlight .kw { color: var(--hl-keyword); }
+#highlight .ty { color: var(--hl-type); }
+#highlight .fn { color: var(--hl-function); }
+#highlight .st { color: var(--hl-string); }
+#highlight .nu { color: var(--hl-number); }
+#highlight .cm { color: var(--hl-comment); font-style: italic; }
+#highlight .tb { color: var(--hl-table); text-decoration: underline dotted; text-underline-offset: 3px; }
+#highlight .br { color: var(--hl-branch); }
+#highlight .op { color: var(--hl-operator); }
+#highlight .err { text-decoration: underline wavy var(--critical); text-underline-offset: 3px; }
+#results { flex: 1; overflow: auto; padding: 8px 10px; }
+.result { margin-bottom: 14px; }
+.result .meta { color: var(--text-secondary); font-size: 12px; margin-bottom: 4px; font-family: var(--mono); }
+.result .error { color: var(--critical); font-family: var(--mono); font-size: 13px; white-space: pre-wrap; }
+.result .notice { color: var(--text-secondary); font-family: var(--mono); font-size: 12px; }
+table.grid { border-collapse: collapse; font: 12px/1.4 var(--mono); }
+table.grid th { position: sticky; top: 0; background: var(--surface-1); text-align: left; font-weight: 600; color: var(--text-secondary);
+                border-bottom: 1px solid var(--axis); padding: 3px 10px 3px 0; white-space: nowrap; }
+table.grid td { border-bottom: 1px solid var(--grid); padding: 2px 10px 2px 0; white-space: pre; max-width: 60ch; overflow: hidden; text-overflow: ellipsis; }
+table.grid td.num { text-align: right; }
+table.grid td.null { color: var(--text-muted); font-style: italic; }
+
+/* benchmarks */
+#runPanel { flex: 0 0 380px; overflow: auto; }
+#runPanel section { padding: 10px; border-bottom: 1px solid var(--border); }
+#runPanel h3 { font-size: 13px; margin: 0 0 8px; }
+.fields { display: grid; grid-template-columns: auto 1fr; gap: 5px 8px; align-items: center; }
+.fields input[type=text] { width: 100%; }
+.phases { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-bottom: 8px; }
+#jobs { list-style: none; margin: 0; padding: 0; }
+#jobs li { display: flex; align-items: center; gap: 8px; padding: 5px 4px; border-radius: 5px; cursor: pointer; font-size: 13px; }
+#jobs li.active { background: var(--accent-soft); }
+#jobs li .st { font-size: 11px; padding: 1px 6px; border-radius: 9px; border: 1px solid var(--border); color: var(--text-secondary); white-space: nowrap; }
+#jobs li .st.running { border-color: var(--accent); color: var(--accent); }
+#jobs li .st.failed { border-color: var(--critical); color: var(--critical); }
+#jobs li .name { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#log { font: 11px/1.4 var(--mono); background: var(--surface-2); border: 1px solid var(--border); border-radius: 5px; padding: 6px; height: 220px;
+       overflow: auto; white-space: pre-wrap; margin: 8px 0 0; color: var(--text-secondary); }
+#chartPanel { flex: 1; }
+.seg { display: inline-flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+.seg button { font: inherit; font-size: 13px; border: none; background: var(--surface-2); color: var(--text-secondary); padding: 4px 12px; cursor: pointer; }
+.seg button.active { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+.view { display: none; flex: 1; min-height: 0; flex-direction: column; }
+.view.active { display: flex; }
+.player input[type=range] { flex: 1; min-width: 120px; accent-color: var(--accent); }
+#treeWrap { position: relative; flex: 1; min-height: 240px; overflow: hidden; }
+#treeSvg { width: 100%; height: 100%; display: block; cursor: grab; touch-action: none; user-select: none; }
+#treeSvg.panning { cursor: grabbing; }
+#treeSvg .tedge { fill: none; stroke: var(--axis); stroke-width: 1.5; vector-effect: non-scaling-stroke; }
+#treeSvg .tedge.dropped { stroke-dasharray: 3 3; opacity: .45; }
+#treeSvg .tedge.path { stroke: var(--accent); stroke-width: 3; opacity: 1; }
+#treeSvg .tmerge { fill: none; stroke: var(--merge); stroke-width: 1.8; stroke-dasharray: 5 4; vector-effect: non-scaling-stroke; }
+#treeSvg .tnode { cursor: pointer; }
+#treeSvg .tnode circle.dot { fill: var(--accent); stroke: var(--surface-1); stroke-width: 1.5; }
+#treeSvg .tnode.root circle.dot { fill: var(--text-primary); }
+#treeSvg .tnode.dropped circle.dot { fill: var(--surface-1); stroke: var(--text-muted); stroke-width: 1.5; opacity: .6; }
+#treeSvg .tnode.merged circle.dot { stroke: var(--merge); stroke-width: 3; }
+#treeSvg .tnode.path circle.dot { stroke: var(--accent); stroke-width: 3; }
+#treeSvg .tnode.hovered circle.dot, #treeSvg .tnode.pinned circle.dot { stroke: var(--text-primary); stroke-width: 3; }
+#treeSvg .tnode circle.hit { fill: transparent; }
+#treeSvg .tnode text { font-size: 11px; fill: var(--text-secondary); paint-order: stroke; stroke: var(--surface-1); stroke-width: 3px; }
+#treeSvg .halo { fill: none; stroke-width: 2.5; animation: pulse 0.9s ease-out infinite; }
+#treeSvg .halo.fork, #treeSvg .halo.change { stroke: var(--accent); }
+#treeSvg .halo.read { stroke: var(--diff); }
+#treeSvg .halo.merge { stroke: var(--merge); }
+#treeSvg .halo.drop, #treeSvg .halo.other { stroke: var(--text-muted); }
+@keyframes pulse { from { opacity: 1; } to { opacity: .2; } }
+#treeEmpty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-muted); pointer-events: none; text-align: center; padding: 20px; }
+#inspector { position: absolute; top: 10px; right: 10px; width: 340px; max-height: calc(100% - 50px); overflow: auto; background: var(--surface-2);
+             border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 20px rgba(0,0,0,.14); padding: 10px 12px; font-size: 12px; display: none; }
+#inspector h4 { margin: 0 0 2px; font-size: 14px; }
+#inspector .sub { color: var(--text-secondary); margin-bottom: 8px; }
+#inspector .sec { color: var(--text-muted); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; margin: 8px 0 3px; }
+#inspector ol { margin: 0; padding-left: 0; list-style: none; }
+#inspector li { font: 11px/1.45 var(--mono); padding: 2px 0; border-bottom: 1px solid var(--grid); white-space: pre-wrap; word-break: break-word; }
+#inspector li .ms { color: var(--text-muted); float: right; margin-left: 8px; }
+#inspector li.inherited { color: var(--text-secondary); }
+#inspector li .who { color: var(--hl-branch); }
+#inspector .chain { font: 11px var(--mono); color: var(--text-secondary); }
+#treeLegend { position: absolute; left: 10px; bottom: 8px; display: flex; flex-wrap: wrap; gap: 2px 12px; font-size: 11px; color: var(--text-secondary);
+              background: color-mix(in srgb, var(--surface-1) 85%, transparent); padding: 3px 6px; border-radius: 5px; }
+.lg { display: inline-block; width: 10px; height: 10px; border-radius: 50%; vertical-align: -1px; margin-right: 4px; }
+.lg.alive { background: var(--accent); }
+.lg.dropped { border: 1.5px solid var(--text-muted); }
+.lg.merged { background: var(--accent); box-shadow: 0 0 0 2px var(--merge); }
+.lg.halo { border: 2px solid var(--accent); background: none; }
+#treeStatus { display: flex; gap: 12px; align-items: baseline; padding: 6px 10px; border-top: 1px solid var(--border); font-size: 12px; color: var(--text-secondary); min-height: 30px; }
+#treeCount { white-space: nowrap; }
+#treeStatement { font: 12px var(--mono); color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+#chartWrap { position: relative; flex: 1; min-height: 260px; overflow: hidden; }
+#chart { width: 100%; height: 100%; display: block; }
+#chart .gridline { stroke: var(--grid); stroke-width: 1; }
+#chart .axis { stroke: var(--axis); stroke-width: 1; }
+#chart .tick { fill: var(--text-muted); font-size: 11px; }
+#chart .axisTitle { fill: var(--text-secondary); font-size: 12px; }
+#chart .line { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+#chart .marker { stroke: var(--surface-1); stroke-width: 2; }
+#chart .crosshair { stroke: var(--text-muted); stroke-width: 1; }
+#chart .label { font-size: 11px; fill: var(--text-secondary); }
+#chartLegend { display: flex; flex-wrap: wrap; gap: 4px 14px; padding: 6px 10px 0; font-size: 12px; color: var(--text-secondary); }
+#chartLegend i { display: inline-block; width: 14px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+#tooltip { position: absolute; pointer-events: none; display: none; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px;
+           padding: 6px 8px; font-size: 12px; box-shadow: 0 4px 14px rgba(0,0,0,.15); white-space: nowrap; }
+#tooltip .h { font-weight: 600; margin-bottom: 2px; }
+#tooltip i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; vertical-align: middle; margin-right: 5px; }
+#tooltip b { font-weight: 600; font-variant-numeric: tabular-nums; margin-left: 8px; }
+#ycols { display: flex; flex-wrap: wrap; gap: 2px 10px; }
+#csvTable { max-height: 30%; overflow: auto; padding: 0 10px 10px; border-top: 1px solid var(--border); }
+</style>
+</head>
+<body>
+<header>
+  <h1>TardisDB</h1>
+  <nav><button data-tab="sqlTab" class="active">Branches &amp; SQL</button><button data-tab="benchTab">Benchmarks</button></nav>
+  <div id="status"><span class="dot"></span><span id="statusText">connecting…</span></div>
+</header>
+<div id="banner"></div>
+<main>
+  <div class="tab active" id="sqlTab">
+    <div class="panel" id="graphPanel">
+      <div class="bar">
+        <h2>Branches</h2>
+        <label>table <select id="table"></select></label>
+        <label>merge <select id="conflict">
+          <option value=" ON CONFLICT KEEP SOURCE">keep source</option>
+          <option value=" ON CONFLICT KEEP TARGET">keep target</option>
+          <option value="">fail on conflict</option>
+        </select></label>
+        <button class="btn" id="fit" title="Fit the graph">Fit</button>
+        <button class="btn" id="refresh" title="Reload branches and tables">Reload</button>
+      </div>
+      <div id="graphWrap">
+        <svg id="graph"><defs>
+          <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+            <path d="M0,0 L10,5 L0,10 z" fill="var(--merge)"/></marker>
+        </defs><g id="viewport"><g id="edges"></g><g id="merges"></g><g id="nodes"></g><path id="preview" class="preview" marker-end="url(#arrow)"/></g></svg>
+        <div id="graphEmpty"></div>
+      </div>
+      <div id="legendGestures">
+        <span><kbd>click</kbd> FROM table VERSION branch</span>
+        <span><kbd>shift</kbd>+<kbd>click</kbd> DIFF with the selected branch</span>
+        <span><kbd>ctrl</kbd>+drag (or <kbd>ctrl</kbd>+hover, click) MERGE into</span>
+        <span><kbd>right-click</kbd> more</span>
+        <span>dashed: merged</span>
+      </div>
+    </div>
+    <div class="panel" id="sqlPanel">
+      <div class="bar">
+        <h2>SQL</h2>
+        <button class="btn primary" id="run" title="Ctrl+Shift+Enter">Run</button>
+        <span class="hint"><kbd>ctrl</kbd>+<kbd>enter</kbd> statement · <kbd>ctrl</kbd>+<kbd>shift</kbd>+<kbd>enter</kbd> all</span>
+        <span style="flex:1"></span>
+        <button class="btn" id="clear">Clear</button>
+        <button class="btn" id="newSession" title="Close the connection: a new session on main, no open transaction">New session</button>
+      </div>
+      <div id="editorWrap"><pre id="highlight" aria-hidden="true"></pre><textarea id="editor" spellcheck="false" placeholder="CREATE TABLE t ( a integer NOT NULL, b integer );
+INSERT INTO t VALUES (1, 10), (2, 20);
+CREATE BRANCH dev FROM main;
+UPDATE t VERSION dev SET b = 99 WHERE a = 1;
+-- then click a branch, shift+click another, ctrl+drag one onto another"></textarea></div>
+      <div id="results"></div>
+    </div>
+  </div>
+
+  <div class="tab" id="benchTab">
+    <div class="panel" id="runPanel">
+      <section>
+        <h3>branchBench run</h3>
+        <div class="fields">
+          <label for="build">build</label><select id="build"></select>
+          <label for="mode">mode</label><select id="mode"></select>
+        </div>
+        <div class="fields" id="modeFields" style="margin-top:5px"></div>
+        <div class="fields" style="margin-top:5px">
+          <label for="cores" title="taskset -c">cores</label><input type="text" id="cores" placeholder="all (e.g. 0-17)">
+          <label for="extra">more flags</label><input type="text" id="extra" placeholder="seed=7 morsel=4096">
+        </div>
+        <div style="margin-top:8px"><button class="btn primary" id="startQuick">Start</button></div>
+      </section>
+      <section>
+        <h3>Phases of run.sh</h3>
+        <div class="phases" id="phases"></div>
+        <div class="fields">
+          <label for="native">natively</label><span><input type="checkbox" id="native" checked> <span class="hint">otherwise in the container (LLVM 7)</span></span>
+          <label for="CORES">CORES</label><input type="text" id="CORES" placeholder="0-17">
+          <label for="ALL_CORES">ALL_CORES</label><input type="text" id="ALL_CORES" placeholder="0-35">
+          <label for="THREADS">THREADS</label><input type="text" id="THREADS" placeholder="18">
+          <label for="LOOP_RUNS">LOOP_RUNS</label><input type="text" id="LOOP_RUNS" placeholder="3">
+        </div>
+        <div style="margin-top:8px"><button class="btn primary" id="startPhases">Start</button> <span class="hint">builds four configurations first; hours for paper</span></div>
+      </section>
+      <section>
+        <h3>Runs</h3>
+        <ul id="jobs"><li class="hint" style="cursor:default">none yet</li></ul>
+        <div id="jobBar" style="display:none;margin-top:6px"><button class="btn" id="stopJob">Stop</button> <span class="hint" id="jobCommand"></span></div>
+        <pre id="log"></pre>
+      </section>
+    </div>
+    <div class="panel" id="chartPanel">
+      <div class="bar">
+        <div class="seg"><button data-view="treeView" class="active">Branch tree</button><button data-view="resultsView">Results</button></div>
+      </div>
+      <div class="view active" id="treeView">
+        <div class="bar">
+          <select id="trace" style="max-width:300px" title="the trace of a run: its statements, in their order"></select>
+          <select id="epoch" title="a run builds a database per measurement"></select>
+          <label>layout <select id="treeLayout"><option value="auto">auto</option><option value="down">top-down</option><option value="right">left to right</option><option value="radial">radial</option></select></label>
+          <label><input type="checkbox" id="showDropped" checked> dropped</label>
+          <button class="btn" id="treeFit">Fit</button>
+          <button class="btn" id="reloadTraces">Reload</button>
+        </div>
+        <div class="bar player">
+          <button class="btn" id="treeStart" title="the empty database">⏮</button>
+          <button class="btn" id="treePlay" title="play the statements">▶</button>
+          <button class="btn" id="treeEnd" title="all statements">⏭</button>
+          <input type="range" id="treeSlider" min="-1" max="-1" value="-1">
+          <label>speed <select id="treeSpeed"><option value="5">5/s</option><option value="20" selected>20/s</option><option value="100">100/s</option><option value="500">500/s</option><option value="3000">3000/s</option></select></label>
+          <label title="stay at the newest statement while the run writes its trace"><input type="checkbox" id="treeFollow" checked> follow</label>
+        </div>
+        <div id="treeWrap">
+          <svg id="treeSvg"><defs>
+            <marker id="tarrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+              <path d="M0,0 L10,5 L0,10 z" fill="var(--merge)"/></marker>
+          </defs><g id="treeViewport"><g id="tEdges"></g><g id="tMerges"></g><g id="tNodes"></g><g id="tHalos"></g></g></svg>
+          <div id="treeEmpty"></div>
+          <div id="inspector"></div>
+          <div id="treeLegend"><span><i class="lg alive"></i>branch</span><span><i class="lg dropped"></i>dropped</span><span><i class="lg merged"></i>merged (arrow: into)</span><span><i class="lg halo"></i>the current statement</span><span class="hint">hover: its changes · click: keep · wheel: zoom</span></div>
+        </div>
+        <div id="treeStatus"><span id="treeCount"></span><code id="treeStatement"></code></div>
+      </div>
+      <div class="view" id="resultsView">
+      <div class="bar">
+        <h2>Results</h2>
+        <select id="csv" style="max-width:340px"></select>
+        <label>x <select id="xcol"></select></label>
+        <label>series by <select id="group"></select></label>
+        <label><input type="checkbox" id="logx"> log x</label>
+        <label><input type="checkbox" id="logy"> log y</label>
+        <button class="btn" id="reloadResults">Reload</button>
+      </div>
+      <div class="bar"><span class="hint">y</span><div id="ycols"></div></div>
+      <div id="chartLegend"></div>
+      <div id="chartWrap"><svg id="chart"></svg><div id="tooltip"></div></div>
+      <div id="csvTable"></div>
+      </div>
+    </div>
+  </div>
+</main>
+<div id="menu"></div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const SVG = "http://www.w3.org/2000/svg";
+const session = sessionStorage.tardisSession || (sessionStorage.tardisSession = Math.random().toString(36).slice(2) + Date.now().toString(36));
+const el = (tag, attrs = {}, parent) => {
+  const e = tag.startsWith("svg:") ? document.createElementNS(SVG, tag.slice(4)) : document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "text") e.textContent = v; else if (k === "cls") e.setAttribute("class", v); else e.setAttribute(k, v);
+  }
+  if (parent) parent.appendChild(e);
+  return e;
+};
+
+async function api(path, body) {
+  const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-TardisDB": "1" }, body: JSON.stringify(body) };
+  const response = await fetch(path, options);
+  if (!response.ok) {
+    let message = response.statusText;
+    try { message = (await response.json()).error; } catch (e) { }
+    throw new Error(message);
+  }
+  return (response.headers.get("Content-Type") || "").startsWith("application/json") ? response.json() : response.text();
+}
+
+// tabs
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("active", t.id === b.dataset.tab));
+  if (b.dataset.tab === "benchTab") { refreshBench(); loadResults(); loadTraces().then(() => { if (!tree.path && $("trace").value) openTrace($("trace").value, false); }); } else fit();
+});
+
+// SQL identifiers: quoted when they are not plain lower-case words
+const ident = name => /^[a-z_][a-z0-9_]*$/.test(name) ? name : '"' + name.replace(/"/g, '""') + '"';
+
+// ---------------------------------------------------------------- branch graph
+const graph = { branches: [], merges: [], tables: [], branch: null, nodes: new Map(), selected: null };
+const view = { x: 0, y: 0, k: 1 };
+const DX = 96, DY = 34;
+
+async function loadGraph() {
+  try {
+    const g = await api("/api/graph?session=" + encodeURIComponent(session));
+    // master is the internal name of main, which the SQL of the page writes
+    const main = n => n === "master" ? "main" : n;
+    g.branches = g.branches.map(b => ({ name: main(b.name), parent: b.parent && main(b.parent) }));
+    g.merges = g.merges.map(m => ({ source: main(m.source), target: main(m.target) }));
+    g.branch = g.branch && main(g.branch);
+    Object.assign(graph, g);
+    $("status").classList.remove("down");
+    $("statusText").textContent = "session on " + (g.branch || "main") + " · " + g.branches.length + " branches · " + g.tables.length + " tables";
+    const table = $("table"), current = table.value;
+    table.replaceChildren(...g.tables.map(t => el("option", { value: t, text: t })));
+    if (g.tables.includes(current)) table.value = current;
+    drawGraph();
+    paint();
+  } catch (e) {
+    $("status").classList.add("down");
+    $("statusText").textContent = "pgserver: " + e.message;
+  }
+}
+
+const natural = new Intl.Collator(undefined, { numeric: true }).compare;
+
+function layout() {
+  // a lane per branch as in git: the first child continues its parent's lane, the others open lanes below
+  const children = new Map(), byName = new Map(graph.branches.map(b => [b.name, b]));
+  const roots = [];
+  for (const b of graph.branches) {
+    if (b.parent && byName.has(b.parent)) {
+      if (!children.has(b.parent)) children.set(b.parent, []);
+      children.get(b.parent).push(b.name);
+    } else roots.push(b.name);
+  }
+  for (const list of children.values()) list.sort(natural);
+  roots.sort((a, b) => (a === "main" ? -1 : b === "main" ? 1 : natural(a, b)));
+  const pos = new Map();
+  let lanes = 0;
+  const place = (name, depth, lane) => {
+    pos.set(name, { x: depth * DX, y: lane * DY, depth, lane });
+    (children.get(name) || []).forEach((child, i) => place(child, depth + 1, i === 0 ? lane : ++lanes));
+  };
+  for (const r of roots) place(r, 0, pos.size ? ++lanes : 0);
+  return pos;
+}
+
+function drawGraph() {
+  const pos = layout();
+  graph.nodes = pos;
+  const edges = $("edges"), merges = $("merges"), nodes = $("nodes");
+  edges.replaceChildren(); merges.replaceChildren(); nodes.replaceChildren();
+  $("graphEmpty").textContent = graph.branches.length ? "" : "no branches";
+  const r = 8;
+  for (const b of graph.branches) {
+    const c = pos.get(b.name), p = b.parent && pos.get(b.parent);
+    if (!p) continue;
+    const d = c.y === p.y ? `M${p.x},${p.y} L${c.x},${c.y}`
+            : `M${p.x},${p.y} L${p.x},${c.y - r} Q${p.x},${c.y} ${p.x + r},${c.y} L${c.x},${c.y}`;
+    el("svg:path", { d, cls: "edge" }, edges);
+  }
+  for (const m of graph.merges) {
+    const s = pos.get(m.source), t = pos.get(m.target);
+    if (!s || !t) continue;
+    el("svg:path", { d: arc(s, t), cls: "merge", "marker-end": "url(#arrow)" }, merges).appendChild(el("svg:title", { text: `${m.source} merged into ${m.target}` }));
+  }
+  for (const b of graph.branches) {
+    const c = pos.get(b.name);
+    const g = el("svg:g", { cls: "node" + (b.parent ? "" : " root") + (graph.selected === b.name ? " selected" : ""), transform: `translate(${c.x},${c.y})` }, nodes);
+    g.dataset.name = b.name;
+    el("svg:circle", { r: 14, cls: "ring" }, g);
+    el("svg:circle", { r: 7, cls: "dot" }, g);
+    el("svg:circle", { r: 16, cls: "hit" }, g);
+    const session = b.name === (graph.branch || "main");
+    el("svg:text", { x: 12, y: -10, cls: session ? "session" : "", text: b.name + (session ? " ●" : "") }, g);
+    el("svg:title", { text: `${b.name}${b.parent ? " · forked from " + b.parent : ""}${session ? " · the session's branch" : ""}` }, g);
+  }
+  if (!view.fitted) fit();
+}
+
+// a curve from one bubble to another, bent to the side, ending at the edge of the target bubble
+function arc(s, t) {
+  const dx = t.x - s.x, dy = t.y - s.y, len = Math.hypot(dx, dy) || 1;
+  const bend = Math.min(60, len * 0.35);
+  let nx = -dy / len, ny = dx / len;
+  if (ny < 0 || (ny === 0 && nx < 0)) { nx = -nx; ny = -ny; } // below the lanes, away from the labels above them
+  const mx = (s.x + t.x) / 2 + nx * bend, my = (s.y + t.y) / 2 + ny * bend;
+  const ex = t.x - (t.x - mx) / Math.hypot(t.x - mx, t.y - my) * 11, ey = t.y - (t.y - my) / Math.hypot(t.x - mx, t.y - my) * 11;
+  return `M${s.x},${s.y} Q${mx},${my} ${ex},${ey}`;
+}
+
+function applyView() { $("viewport").setAttribute("transform", `translate(${view.x},${view.y}) scale(${view.k})`); }
+function fit() {
+  const svg = $("graph"), w = svg.clientWidth, h = svg.clientHeight;
+  if (!w || !graph.nodes.size) return;
+  const xs = [...graph.nodes.values()].map(p => p.x), ys = [...graph.nodes.values()].map(p => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs) + 90, minY = Math.min(...ys) - 24, maxY = Math.max(...ys) + 20;
+  view.k = Math.min(1.6, Math.max(0.15, Math.min((w - 40) / (maxX - minX || 1), (h - 30) / (maxY - minY || 1))));
+  view.x = 24 - minX * view.k;
+  view.y = (h - (maxY - minY) * view.k) / 2 - minY * view.k;
+  if (view.y > 30 - minY * view.k) view.y = 30 - minY * view.k;
+  view.fitted = true;
+  applyView();
+}
+$("fit").onclick = fit;
+$("refresh").onclick = loadGraph;
+new ResizeObserver(() => { if (view.fitted) fit(); }).observe($("graphWrap"));
+
+// pointer: click, shift+click, ctrl+drag, ctrl+hover, and panning the background
+const toGraph = ev => {
+  const rect = $("graph").getBoundingClientRect();
+  return { x: (ev.clientX - rect.left - view.x) / view.k, y: (ev.clientY - rect.top - view.y) / view.k };
+};
+const nodeAt = ev => { const g = ev.target.closest && ev.target.closest(".node"); return g ? g.dataset.name : null; };
+const mergeKey = ev => ev.ctrlKey || ev.metaKey || ev.altKey;
+let drag = null;
+
+function setMarks(target) {
+  document.querySelectorAll("#nodes .node").forEach(g => {
+    g.classList.toggle("selected", g.dataset.name === graph.selected);
+    g.classList.toggle("target", g.dataset.name === target);
+  });
+}
+function showPreview(from, to) {
+  const s = graph.nodes.get(from), p = $("preview");
+  if (!s || !to) { p.setAttribute("d", ""); return; }
+  p.setAttribute("d", arc(s, to));
+}
+
+$("graph").addEventListener("pointerdown", ev => {
+  if (ev.button !== 0) return;
+  const name = nodeAt(ev);
+  if (name && mergeKey(ev)) {
+    drag = { kind: "merge", source: name, moved: false };
+  } else if (!name) {
+    drag = { kind: "pan", x: ev.clientX, y: ev.clientY, vx: view.x, vy: view.y };
+    $("graph").classList.add("panning");
+  } else drag = { kind: "click", source: name };
+  $("graph").setPointerCapture(ev.pointerId);
+});
+$("graph").addEventListener("pointermove", ev => {
+  const over = document.elementFromPoint(ev.clientX, ev.clientY);
+  const hovered = over && over.closest && over.closest("#nodes .node") ? over.closest(".node").dataset.name : null;
+  if (drag && drag.kind === "pan") {
+    view.x = drag.vx + ev.clientX - drag.x; view.y = drag.vy + ev.clientY - drag.y; applyView();
+  } else if (drag && drag.kind === "merge") {
+    drag.moved = true;
+    const target = hovered && hovered !== drag.source ? hovered : null;
+    showPreview(drag.source, target ? graph.nodes.get(target) : toGraph(ev));
+    setMarks(target);
+  } else if (!drag && mergeKey(ev) && graph.selected && hovered && hovered !== graph.selected) {
+    showPreview(graph.selected, graph.nodes.get(hovered)); // ctrl+hover: the merge a click would write
+    setMarks(hovered);
+  } else if (!drag) {
+    showPreview(null); setMarks(null);
+  }
+});
+$("graph").addEventListener("pointerup", ev => {
+  const d = drag; drag = null;
+  $("graph").classList.remove("panning");
+  showPreview(null); setMarks(null);
+  if (!d) return;
+  const over = document.elementFromPoint(ev.clientX, ev.clientY);
+  const name = over && over.closest && over.closest("#nodes .node") ? over.closest(".node").dataset.name : null;
+  if (d.kind === "merge") {
+    if (d.moved && name && name !== d.source) insertStatement(mergeSql(d.source, name));
+    else if (!d.moved && graph.selected && name === d.source && name !== graph.selected) insertStatement(mergeSql(graph.selected, name));
+    else if (!d.moved) select(name);
+  } else if (d.kind === "click" && name === d.source) {
+    if (ev.shiftKey) diff(name); else { select(name); insertFrom(name); }
+  }
+});
+$("graph").addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const rect = $("graph").getBoundingClientRect(), mx = ev.clientX - rect.left, my = ev.clientY - rect.top;
+  const k = Math.min(3, Math.max(0.1, view.k * Math.exp(-ev.deltaY * 0.0015)));
+  view.x = mx - (mx - view.x) * k / view.k; view.y = my - (my - view.y) * k / view.k; view.k = k;
+  applyView();
+}, { passive: false });
+document.addEventListener("keyup", ev => { if (!mergeKey(ev) && !drag) { showPreview(null); setMarks(null); } });
+
+function select(name) {
+  graph.selected = name; setMarks(null);
+  document.querySelectorAll("#nodes .node.diffpeer").forEach(g => g.classList.remove("diffpeer"));
+}
+function table() {
+  const t = $("table").value;
+  if (!t) { flash("No table yet: create one first, then click a branch."); return null; }
+  return ident(t);
+}
+function mergeSql(source, target) { return `MERGE BRANCH ${ident(source)} INTO ${ident(target)}${$("conflict").value};`; }
+
+// ---------------------------------------------------------------- editor
+const editor = $("editor");
+
+// syntax highlighting: the tokens of the text as spans in the copy below the textarea
+const KEYWORDS = new Set(("select from where and or not in is null as on join left right inner outer full cross natural using group by having order asc desc " +
+  "nulls first last limit offset distinct all any some exists between like ilike case when then else end cast insert into values update set delete " +
+  "create drop alter table index column add rename to default primary key references unique check constraint if begin commit rollback abort " +
+  "transaction with recursive union intersect except over partition rows range preceding following current row unbounded window filter " +
+  "branch version merge diff conflict keep source target descendants leaves show branches merges tables columns databases database copy " +
+  "explain analyze verbose format json true false loop while for return declare do lateral returning type").split(" "));
+const TYPES = new Set("integer int bigint smallint numeric decimal double precision real float text varchar char character varying boolean bool date timestamp time interval".split(" "));
+const TOKEN = /(--[^\n]*|\/\*[\s\S]*?(?:\*\/|$))|('(?:[^']|'')*'?)|("(?:[^"]|"")*"?)|(\b\d+(?:\.\d+)?(?:[eE][-+]?\d+)?\b|\.\d+\b)|([A-Za-z_][A-Za-z0-9_$]*)|([-+*\/<>=!|@^%:~&#]+|[(),;\[\].])/g;
+
+function highlight(text, errorAt) {
+  const out = document.createDocumentFragment();
+  const tables = new Set(graph.tables), branches = new Set(graph.branches.map(b => b.name));
+  const unquote = w => w.startsWith('"') ? w.slice(1, -1).replace(/""/g, '"') : w.toLowerCase();
+  let last = 0, prev = "", prev2 = "", statement = "";
+  const push = (piece, cls, at) => {
+    if (!piece) return;
+    if (errorAt != null && at <= errorAt && errorAt < at + piece.length) cls = (cls ? cls + " " : "") + "err";
+    if (!cls) { out.append(piece); return; }
+    const span = document.createElement("span");
+    span.className = cls; span.textContent = piece; out.append(span);
+  };
+  for (const m of text.matchAll(TOKEN)) {
+    push(text.slice(last, m.index), "", last);
+    const word = m[0], lower = word.toLowerCase();
+    let cls = "";
+    if (m[1]) cls = "cm";
+    else if (m[2]) cls = "st";
+    else if (m[4]) cls = "nu";
+    else if (m[6]) { cls = "op"; if (word.includes(";")) statement = ""; }
+    else {
+      // a name: of a branch where the syntax takes one, of a known table, or a keyword, a type or a function
+      const name = unquote(word);
+      const branchSlot = prev === "version" || (prev === "branch" && prev2 !== "show") || (statement === "merge" && prev === "into") ||
+                         (statement === "create branch" && prev === "from") || (prev === "=" && prev2 === "branch");
+      if (branchSlot && (branches.has(name) || m[5])) cls = "br";
+      else if (m[3]) cls = tables.has(name) ? "tb" : "";
+      else if (TYPES.has(lower)) cls = "ty";
+      else if (KEYWORDS.has(lower)) cls = "kw";
+      else if (prev === "table" || (tables.has(name) && ["from", "join", "into", "update", "copy", ",", "diff", "(", "on"].includes(prev))) cls = "tb";
+      else if (/^\s*\(/.test(text.slice(m.index + word.length, m.index + word.length + 8))) cls = "fn";
+      if (!statement) statement = lower;
+      else if (statement === "create" && prev === "create") statement = "create " + lower;
+    }
+    if (!m[1]) { prev2 = prev; prev = m[6] ? word.trim().slice(-1) : unquote(word); }
+    push(word, cls, m.index);
+    last = m.index + word.length;
+  }
+  push(text.slice(last), "", last);
+  out.append("\n"); // the line after a final newline exists in the textarea, too
+  return out;
+}
+let errorAt = null; // the offset of the last error, underlined until the text changes
+function paint() {
+  $("highlight").replaceChildren(highlight(editor.value, errorAt));
+  $("highlight").scrollTop = editor.scrollTop;
+}
+editor.addEventListener("scroll", () => { $("highlight").scrollTop = editor.scrollTop; });
+editor.addEventListener("input", () => { errorAt = null; paint(); });
+let lastFragment = null; // the FROM clause of the last click, which the next click replaces
+
+function insertFrom(branch) {
+  const t = table();
+  if (!t) return;
+  const fragment = `FROM ${t} VERSION ${ident(branch)}`;
+  const text = editor.value;
+  let start = editor.selectionStart, end = editor.selectionEnd;
+  if (start === end && lastFragment && text.slice(0, start).endsWith(lastFragment)) {
+    start -= lastFragment.length; // the next click of a row replaces the branch of the last
+  } else if (start === end) {
+    // the statement of the cursor reads a table: set its branch, of the table chosen above if it reads that one
+    const s = currentStatement();
+    if (s && start >= s[0] && start <= s[1]) {
+      const re = /\b(FROM|JOIN|,)(\s+)("(?:[^"]|"")*"|\w+)(\s+VERSION\s+(?:"(?:[^"]|"")*"|\w+))?/gi, part = text.slice(s[0], s[1]);
+      const name = id => id.startsWith('"') ? id.slice(1, -1).replace(/""/g, '"') : id.toLowerCase();
+      const found = [...part.matchAll(re)].filter(m => graph.tables.includes(name(m[3])));
+      const m = found.find(m => name(m[3]) === $("table").value) || found[0];
+      if (m) {
+        const at = s[0] + m.index + m[1].length + m[2].length;
+        editor.setRangeText(`${m[3]} VERSION ${ident(branch)}`, at, at + m[3].length + (m[4] || "").length, "preserve");
+        lastFragment = null;
+        paint();
+        editor.focus();
+        return;
+      }
+    }
+    const line = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+    if (!line.trim() || text.slice(0, start).trim().endsWith(";") || !text.slice(0, start).trim()) {
+      // after a complete statement: a new one, with the cursor behind its FROM clause for the next click
+      insertStatement(`SELECT * ${fragment};`);
+      editor.setSelectionRange(editor.selectionStart - 1, editor.selectionStart - 1);
+      lastFragment = fragment;
+      return;
+    }
+    while (start < text.length && /\w/.test(text[start])) start++; // not into a word
+    end = start;
+  }
+  const glue = start > 0 && !/\s/.test(text[start - 1]) ? " " : "";
+  editor.setRangeText(glue + fragment, start, end, "end");
+  lastFragment = fragment;
+  paint();
+  editor.focus();
+}
+
+function diff(branch) {
+  const t = table();
+  if (!t) return;
+  const other = graph.selected && graph.selected !== branch ? graph.selected : (graph.branch || "main");
+  if (other === branch) { flash("Select another branch first (click), then shift+click this one."); return; }
+  insertStatement(`SELECT * FROM DIFF(${t} VERSION ${ident(other)}, ${t} VERSION ${ident(branch)});`);
+  document.querySelectorAll("#nodes .node").forEach(g => g.classList.toggle("diffpeer", g.dataset.name === branch));
+}
+
+// a statement on a line of its own, after the line of the cursor; the cursor behind it
+function insertStatement(sql) {
+  const text = editor.value;
+  let at = text.indexOf("\n", editor.selectionEnd);
+  if (at < 0) at = text.length;
+  const pre = text.slice(0, at).trim() ? "\n" : "";
+  editor.setRangeText(pre + sql, at, at, "end");
+  lastFragment = null;
+  paint();
+  editor.focus();
+}
+
+// the statements of the editor: [start, end) at the semicolons outside of strings, quoted names and comments
+function statements(text) {
+  const out = [];
+  let start = 0, i = 0;
+  while (i < text.length) {
+    const c = text[i];
+    if (c === "'" || c === '"') { i = text.indexOf(c, i + 1); while (i >= 0 && text[i + 1] === c) i = text.indexOf(c, i + 2); i = i < 0 ? text.length : i + 1; }
+    else if (c === "-" && text[i + 1] === "-") { i = text.indexOf("\n", i); if (i < 0) i = text.length; }
+    else if (c === "/" && text[i + 1] === "*") { i = text.indexOf("*/", i + 2); i = i < 0 ? text.length : i + 2; }
+    else if (c === ";") { out.push([start, i + 1]); start = ++i; }
+    else i++;
+  }
+  if (text.slice(start).trim()) out.push([start, text.length]);
+  return out;
+}
+// the statement of the cursor; behind a semicolon, the statement it ends
+function currentStatement() {
+  const text = editor.value, cursor = editor.selectionStart;
+  const list = statements(text).filter(([a, b]) => text.slice(a, b).replace(/--[^\n]*/g, "").trim());
+  return list.find(([a, b]) => cursor > a && cursor <= b && text.slice(a, cursor).trim()) || list.find(([a, b]) => cursor <= b) || list[list.length - 1];
+}
+
+editor.addEventListener("keydown", ev => {
+  if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); run(ev.shiftKey ? "all" : "statement"); }
+  if (ev.key === "Tab") { ev.preventDefault(); editor.setRangeText("    ", editor.selectionStart, editor.selectionEnd, "end"); paint(); }
+});
+editor.addEventListener("input", () => { lastFragment = null; });
+$("run").onclick = () => run("all");
+$("clear").onclick = () => { editor.value = ""; lastFragment = null; errorAt = null; paint(); editor.focus(); };
+$("newSession").onclick = async () => { await api("/api/reset", { session }); results([{ tag: "new session on main" }], 0); loadGraph(); };
+
+function flash(message) { results([{ notices: [message] }], null); }
+
+let running = false;
+async function run(what) {
+  if (running) return;
+  let offset = 0, end = editor.value.length;
+  if (editor.selectionStart !== editor.selectionEnd) [offset, end] = [editor.selectionStart, editor.selectionEnd];
+  else if (what === "statement") { const s = currentStatement(); if (!s) return; [offset, end] = s; }
+  const sql = editor.value.slice(offset, end);
+  if (!sql.trim()) return;
+  running = true; $("run").disabled = true; $("results").style.opacity = 0.5;
+  try {
+    const r = await api("/api/query", { session, sql });
+    results(r.results, r.ms);
+    banner(r.benchmark ? `A benchmark runs (${r.benchmark}): queries here share the machine and disturb its timings.` : "");
+    errorAt = errorOffset(r.results, sql, offset);
+    if (errorAt != null) editor.setSelectionRange(errorAt, errorAt);
+    paint();
+  } catch (e) {
+    results([{ error: { message: e.message } }], null);
+  } finally {
+    running = false; $("run").disabled = false; $("results").style.opacity = 1;
+    loadGraph();
+  }
+}
+
+// where the error of a run is in the editor: its position, or the token its message quotes in the failed statement
+function errorOffset(list, sql, offset) {
+  const k = list.findIndex(x => x.error);
+  if (k < 0) return null;
+  if (list[k].error.position) return offset + Number(list[k].error.position) - 1;
+  const parts = statements(sql).filter(([a, b]) => sql.slice(a, b).replace(/--[^\n]*/g, "").trim());
+  const part = parts[k];
+  const quoted = /(?:found|column|table|relation|branch|function|type) '([^']+)'/i.exec(list[k].error.message) || /'([^']+)'/.exec(list[k].error.message);
+  if (!part || !quoted) return null;
+  const word = quoted[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = new RegExp(/^\w/.test(quoted[1]) ? `\\b${word}\\b` : word, "i").exec(sql.slice(part[0], part[1]));
+  return m ? offset + part[0] + m.index : null;
+}
+
+const numeric = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
+function results(list, ms) {
+  const out = $("results");
+  out.replaceChildren();
+  if (ms != null) el("div", { cls: "hint", text: `${list.length} statement${list.length === 1 ? "" : "s"} · ${ms.toFixed(1)} ms` }, out);
+  for (const r of list) {
+    const box = el("div", { cls: "result" }, out);
+    for (const n of r.notices || []) el("div", { cls: "notice", text: n }, box);
+    if (r.error) el("div", { cls: "error", text: (r.error.code ? r.error.code + ": " : "") + r.error.message }, box);
+    if (r.columns) {
+      const shown = r.rows.length < r.count ? ` (showing ${r.rows.length})` : "";
+      el("div", { cls: "meta", text: `${r.tag || ""} · ${r.count} row${r.count === 1 ? "" : "s"}${shown}` }, box);
+      box.appendChild(gridTable(r.columns, r.rows));
+    } else if (r.tag) el("div", { cls: "meta", text: r.tag }, box);
+  }
+}
+function gridTable(columns, rows) {
+  const t = el("table", { cls: "grid" });
+  const head = el("tr", {}, el("thead", {}, t));
+  columns.forEach(c => el("th", { text: c }, head));
+  const body = el("tbody", {}, t);
+  for (const row of rows) {
+    const tr = el("tr", {}, body);
+    row.forEach(v => el("td", v === null ? { cls: "null", text: "NULL" } : { cls: numeric.test(v) ? "num" : "", text: v }, tr));
+  }
+  return t;
+}
+function banner(text) { $("banner").textContent = text; $("banner").style.display = text ? "block" : "none"; }
+
+// context menu
+const menu = $("menu");
+$("graph").addEventListener("contextmenu", ev => {
+  const name = nodeAt(ev);
+  if (!name) return;
+  ev.preventDefault();
+  const t = $("table").value;
+  const items = [
+    [`SET branch = ${name} (run)`, () => runNow(`SET branch = ${ident(name)}`)],
+    [`SELECT * FROM ${t || "…"} VERSION ${name} (run)`, () => { if (t) runNow(`SELECT * FROM ${ident(t)} VERSION ${ident(name)};`); }],
+    ["CREATE BRANCH … FROM here", () => insertStatement(`CREATE BRANCH ${ident(name + "_child")} FROM ${ident(name)};`)],
+    [`MERGE BRANCH ${name} INTO its parent`, () => { const b = graph.branches.find(x => x.name === name); if (b && b.parent) insertStatement(mergeSql(name, b.parent)); }],
+    ["DROP BRANCH", () => insertStatement(`DROP BRANCH ${ident(name)};`)],
+  ];
+  menu.replaceChildren(el("div", { cls: "title", text: name }));
+  for (const [label, action] of items) el("div", { text: label }, menu).onclick = () => { menu.style.display = "none"; action(); };
+  menu.style.left = ev.clientX + "px"; menu.style.top = ev.clientY + "px"; menu.style.display = "block";
+});
+document.addEventListener("click", ev => { if (!menu.contains(ev.target)) menu.style.display = "none"; });
+async function runNow(sql) {
+  const r = await api("/api/query", { session, sql }).catch(e => ({ results: [{ error: { message: e.message } }] }));
+  results(r.results, r.ms ?? null);
+  loadGraph();
+}
+
+// ---------------------------------------------------------------- benchmarks
+const MODE_FLAGS = {
+  depth: { n: 100000, frac: 0.01, runs: 3, threads: 8, depths: "0,1,2,4,8,16,32,64", version_map: 0 },
+  fork: { sizes: "10000,100000,1000000", runs: 3, threads: 8 },
+  agentic: { topology: "mcts", n: 100000, iterations: 100, width: 4, mutations: 1000, threads: 8 },
+  crossbranch: { n: 100000, frac: 0.01, ks: "1,2,4,8,16,32,64", runs: 3, threads: 8, mainfrac: 0, aggregates: "sum(b)" },
+  diffmerge: { n: 100000, divergences: "10,100,1000,10000", runs: 3, threads: 8 },
+  cycles: { n: 100000, frac: 0.01, gc: "true", keep: "false", threads: 8 },
+  concurrent: { n: 100000, clients: "1,2,4,8", latching: "branch", seconds: 1, threads: 1 },
+  schema: { n: 100000, runs: 3, threads: 8 },
+  verify: { ops: 3000, deep: "false", schema: "false", crossbranch: "true" },
+};
+let bench = { jobs: [] }, shownJob = null, logSince = 0, logTimer = null, startedHere = null;
+
+async function refreshBench() {
+  bench = await api("/api/bench").catch(() => bench);
+  if ($("build").options.length === 0 && bench.builds) {
+    $("build").replaceChildren(...bench.builds.map(b => el("option", { value: b, text: b })));
+    $("mode").replaceChildren(...bench.modes.map(m => el("option", { value: m, text: m })));
+    $("phases").replaceChildren(...bench.phases.map(p => { const l = el("label"); el("input", { type: "checkbox", value: p }, l); l.append(p); return l; }));
+    modeFields();
+  }
+  drawJobs();
+  const live = bench.jobs.find(j => j.status === "running");
+  banner(live ? `Running: ${live.name}. Queries in the SQL tab share the machine with it and disturb its timings.` : "");
+  if (live && shownJob === null) showJob(live.id);
+}
+function modeFields() {
+  const box = $("modeFields");
+  box.replaceChildren();
+  for (const [k, v] of Object.entries(MODE_FLAGS[$("mode").value] || {})) {
+    el("label", { for: "f_" + k, text: k }, box);
+    el("input", { type: "text", id: "f_" + k, value: v, "data-flag": k }, box);
+  }
+}
+$("mode").onchange = modeFields;
+function drawJobs() {
+  const list = $("jobs");
+  if (!bench.jobs.length) return;
+  list.replaceChildren(...bench.jobs.slice().reverse().map(j => {
+    const li = el("li", { cls: shownJob === j.id ? "active" : "" });
+    el("span", { cls: "st " + j.status, text: j.status }, li);
+    el("span", { cls: "name", text: j.name, title: j.command }, li);
+    el("span", { cls: "hint", text: duration(j) }, li);
+    li.onclick = () => showJob(j.id);
+    return li;
+  }));
+}
+const duration = j => { const s = ((j.ended || Date.now() / 1000) - j.started); return s < 60 ? s.toFixed(0) + " s" : (s / 60).toFixed(1) + " min"; };
+
+async function start(spec) {
+  try {
+    const { id } = await api("/api/jobs", spec);
+    startedHere = id;
+    shownJob = null;
+    await refreshBench();
+    showJob(id);
+  } catch (e) { alert(e.message); }
+}
+$("startQuick").onclick = () => {
+  const flags = {};
+  document.querySelectorAll("#modeFields input").forEach(i => flags[i.dataset.flag] = i.value);
+  for (const kv of $("extra").value.split(/\s+/).filter(Boolean)) { const [k, ...v] = kv.replace(/^--?/, "").split("="); flags[k] = v.join("="); }
+  start({ kind: "quick", build: $("build").value, mode: $("mode").value, flags, cores: $("cores").value });
+};
+$("startPhases").onclick = () => {
+  const phases = [...document.querySelectorAll("#phases input:checked")].map(i => i.value);
+  const spec = { kind: "phases", phases, native: $("native").checked };
+  for (const k of ["CORES", "ALL_CORES", "THREADS", "LOOP_RUNS"]) spec[k] = $(k).value;
+  start(spec);
+};
+$("stopJob").onclick = () => shownJob !== null && api(`/api/jobs/${shownJob}/stop`, {}).then(refreshBench);
+
+function showJob(id) {
+  shownJob = id; logSince = 0; $("log").textContent = "";
+  clearTimeout(logTimer);
+  drawJobs();
+  pollJob();
+}
+async function pollJob() {
+  if (shownJob === null) return;
+  const id = shownJob;
+  const j = await api(`/api/jobs/${id}?since=${logSince}`).catch(() => null);
+  if (!j || id !== shownJob) return;
+  const log = $("log"), atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 4;
+  if (j.log.length) { log.append(j.log.join("\n") + "\n"); logSince += j.log.length; }
+  if (atEnd) log.scrollTop = log.scrollHeight;
+  $("jobBar").style.display = "block";
+  $("stopJob").disabled = j.status !== "running";
+  $("jobCommand").textContent = j.command + (j.out ? " → " + j.out : "") + (j.csv ? " → " + j.csv : "");
+  const b = bench.jobs.find(x => x.id === id);
+  if (b && b.status !== j.status) { Object.assign(b, j); refreshBench(); }
+  if (j.trace && tree.path !== j.trace && (j.status === "running" || startedHere === id)) {
+    startedHere = null; // a run started here shows its tree, live while it runs
+    await loadTraces(j.trace);
+    await openTrace(j.trace, j.status === "running");
+  }
+  if (j.trace && tree.path === j.trace && j.status === "running") tree.live = true;
+  if (j.status === "running") logTimer = setTimeout(pollJob, 1000);
+  else if (j.csv) { await loadResults(); $("csv").value = j.csv; loadCsv(); }
+  if (j.status !== "running" && j.trace && tree.path === j.trace && tree.live) { await followTrace(); tree.live = false; showTreeStatus(); }
+  else if (j.out) loadResults();
+}
+
+// ---------------------------------------------------------------- results and chart
+let data = null;
+async function loadResults() {
+  const files = await api("/api/results").catch(() => []);
+  const select = $("csv"), current = select.value;
+  const groups = new Map();
+  for (const f of files) { const dir = f.path.slice(0, f.path.lastIndexOf("/")); if (!groups.has(dir)) groups.set(dir, []); groups.get(dir).push(f); }
+  select.replaceChildren(el("option", { value: "", text: files.length ? "choose a CSV…" : "no results" }));
+  for (const [dir, list] of groups) {
+    const og = el("optgroup", { label: dir }, select);
+    for (const f of list) el("option", { value: f.path, text: f.path.slice(dir.length + 1) }, og);
+  }
+  if (files.some(f => f.path === current)) select.value = current;
+}
+$("reloadResults").onclick = loadResults;
+$("csv").onchange = loadCsv;
+
+function parseCsv(text) {
+  const rows = [];
+  let row = [], field = "", quoted = false;
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c === '"' && text[i + 1] === '"') { field += '"'; i++; } else if (c === '"') quoted = false; else field += c;
+    } else if (c === '"') quoted = true;
+    else if (c === ",") { row.push(field); field = ""; }
+    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(field); rows.push(row); row = []; field = ""; }
+    else field += c;
+  }
+  if (field || row.length) { row.push(field); rows.push(row); }
+  return rows.filter(r => r.length > 1 || r[0] !== "");
+}
+
+async function loadCsv() {
+  const path = $("csv").value;
+  if (!path) return;
+  const rows = parseCsv(await api("/api/csv?path=" + encodeURIComponent(path)));
+  const header = rows[0] || [], body = rows.slice(1).filter(r => r.length === header.length);
+  const missing = v => v === "" || /^-?(nan|inf(inity)?)$/i.test(v); // no measurement: no point
+  const isNum = header.map((_, i) => body.some(r => numeric.test(r[i])) && body.every(r => missing(r[i]) || numeric.test(r[i])));
+  const varies = header.map((_, i) => new Set(body.map(r => r[i])).size > 1);
+  data = { path, header, body, isNum };
+  const nums = header.filter((h, i) => isNum[i] && varies[i]);
+  $("xcol").replaceChildren(...header.filter((_, i) => isNum[i]).map(h => el("option", { value: h, text: h })));
+  if (nums.length) $("xcol").value = nums[0];
+  const cats = header.filter((h, i) => !isNum[i] && varies[i] && new Set(body.map(r => r[i])).size <= 8);
+  $("group").replaceChildren(el("option", { value: "", text: "—" }), ...cats.map(h => el("option", { value: h, text: h })));
+  if (cats.length) $("group").value = cats[0];
+  const ys = nums.filter(h => h !== $("xcol").value);
+  const preferred = ys.filter(h => /_ms$/.test(h));
+  const chosen = new Set((preferred.length ? preferred : ys.slice(-1)).slice(0, 4));
+  $("ycols").replaceChildren(...ys.map(h => { const l = el("label"); const c = el("input", { type: "checkbox", value: h }, l); c.checked = chosen.has(h); c.onchange = drawChart; l.append(h); return l; }));
+  const xs = body.map(r => Number(r[header.indexOf($("xcol").value)])).filter(v => v > 0);
+  $("logx").checked = xs.length > 1 && Math.max(...xs) / Math.min(...xs) >= 100;
+  $("logy").checked = false;
+  drawChart();
+  const table = $("csvTable");
+  table.replaceChildren(el("div", { cls: "hint", text: `${body.length} rows · ${path}`, style: "padding:6px 0" }), gridTable(header, body));
+}
+["xcol", "group", "logx", "logy"].forEach(id => $(id).onchange = drawChart);
+
+const COLORS = ["--s1", "--s2", "--s3", "--s4", "--s5", "--s6", "--s7", "--s8"].map(v => `var(${v})`);
+const fmt = v => Math.abs(v) >= 1e6 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : +v.toPrecision(4) + "";
+
+function scale(values, log, lo, hi) {
+  // log: a pseudo-logarithm, log10(1 + v), so that 0 (depth 0, no divergence) stays on the axis
+  const f = log ? v => Math.log10(1 + Math.max(0, v)) : v => v;
+  let min = Math.min(...values.map(f)), max = Math.max(...values.map(f));
+  if (!log) { min = Math.min(0, min); }
+  if (min === max) { max = min + 1; }
+  const s = v => lo + (f(v) - min) / (max - min) * (hi - lo);
+  let ticks = [];
+  if (log) {
+    const top = Math.pow(10, max) - 1;
+    ticks = [0]; for (let v = 1; v <= top * 1.0001; v *= 10) ticks.push(v);
+    if (ticks.length < 4) { ticks = [0]; for (let v = 1; v <= top * 1.0001; v *= 2) ticks.push(v); }
+    ticks = ticks.filter(v => f(v) >= min - 1e-9);
+  } else {
+    const span = max - min, step0 = Math.pow(10, Math.floor(Math.log10(span / 5)));
+    const step = [1, 2, 5, 10].map(m => m * step0).find(s => span / s <= 6);
+    for (let v = Math.ceil(min / step) * step; v <= max + 1e-9; v += step) ticks.push(+v.toPrecision(12));
+  }
+  return { s, ticks };
+}
+
+function drawChart() {
+  const svg = $("chart"), legend = $("chartLegend"), tip = $("tooltip");
+  svg.replaceChildren(); legend.replaceChildren(); tip.style.display = "none";
+  if (!data) return;
+  const { header, body } = data;
+  const xi = header.indexOf($("xcol").value), gi = header.indexOf($("group").value);
+  const ys = [...document.querySelectorAll("#ycols input:checked")].map(i => i.value);
+  if (xi < 0 || !ys.length) return;
+  const groups = gi >= 0 ? [...new Set(body.map(r => r[gi]))] : [null];
+  let series = [];
+  for (const g of groups) for (const y of ys) {
+    const yi = header.indexOf(y);
+    const points = body.filter(r => g === null || r[gi] === g).filter(r => r[xi] !== "" && r[yi] !== "")
+      .map(r => ({ x: Number(r[xi]), y: Number(r[yi]) })).filter(p => isFinite(p.x) && isFinite(p.y)).sort((a, b) => a.x - b.x);
+    series.push({ name: [g, ys.length > 1 || g === null ? y : null].filter(v => v !== null).join(" · "), points });
+  }
+  if (series.length > 8) { legend.append(el("span", { cls: "hint", text: `${series.length} series: showing the first 8; choose fewer y columns` })); series = series.slice(0, 8); }
+  series.forEach((s, i) => s.color = COLORS[i]);
+  for (const s of series) { const item = el("span", {}, legend); el("i", { style: `background:${s.color}` }, item); item.append(s.name); }
+
+  const w = svg.clientWidth, h = svg.clientHeight, m = { l: 64, r: series.length <= 4 ? 120 : 20, t: 14, b: 42 };
+  const all = series.flatMap(s => s.points);
+  if (!all.length || w < 100) return;
+  const X = scale(all.map(p => p.x), $("logx").checked, m.l, w - m.r), Y = scale(all.map(p => p.y), $("logy").checked, h - m.b, m.t);
+  for (const t of Y.ticks) {
+    el("svg:line", { x1: m.l, x2: w - m.r, y1: Y.s(t), y2: Y.s(t), cls: "gridline" }, svg);
+    el("svg:text", { x: m.l - 8, y: Y.s(t) + 4, "text-anchor": "end", cls: "tick", text: fmt(t) }, svg);
+  }
+  for (const t of X.ticks) el("svg:text", { x: X.s(t), y: h - m.b + 16, "text-anchor": "middle", cls: "tick", text: fmt(t) }, svg);
+  el("svg:line", { x1: m.l, x2: w - m.r, y1: h - m.b, y2: h - m.b, cls: "axis" }, svg);
+  el("svg:text", { x: (m.l + w - m.r) / 2, y: h - 6, "text-anchor": "middle", cls: "axisTitle", text: header[xi] + ($("logx").checked ? " (log)" : "") }, svg);
+  el("svg:text", { x: 14, y: (m.t + h - m.b) / 2, "text-anchor": "middle", cls: "axisTitle", transform: `rotate(-90 14 ${(m.t + h - m.b) / 2})`,
+                   text: (ys.length === 1 ? ys[0] : ys.every(y => /_ms$/.test(y)) ? "ms" : "value") + ($("logy").checked ? " (log)" : "") }, svg);
+  for (const s of series) {
+    if (!s.points.length) continue;
+    el("svg:path", { d: s.points.map((p, i) => (i ? "L" : "M") + X.s(p.x) + "," + Y.s(p.y)).join(" "), cls: "line", stroke: s.color }, svg);
+    if (s.points.length <= 40) for (const p of s.points) el("svg:circle", { cx: X.s(p.x), cy: Y.s(p.y), r: 4, fill: s.color, cls: "marker" }, svg);
+  }
+  if (series.length <= 4) { // direct labels at the line ends, pushed apart
+    const ends = series.filter(s => s.points.length).map(s => ({ s, y: Y.s(s.points[s.points.length - 1].y) })).sort((a, b) => a.y - b.y);
+    for (let i = 1; i < ends.length; i++) ends[i].y = Math.max(ends[i].y, ends[i - 1].y + 14);
+    for (const e of ends) el("svg:text", { x: w - m.r + 8, y: e.y + 4, cls: "label", text: e.s.name.length > 18 ? e.s.name.slice(0, 17) + "…" : e.s.name }, svg);
+  }
+  // crosshair: the nearest x, every series at it
+  const xsAll = [...new Set(all.map(p => p.x))].sort((a, b) => a - b);
+  const cross = el("svg:line", { y1: m.t, y2: h - m.b, cls: "crosshair", visibility: "hidden" }, svg);
+  const hit = el("svg:rect", { x: m.l, y: m.t, width: Math.max(0, w - m.l - m.r), height: Math.max(0, h - m.t - m.b), fill: "transparent" }, svg);
+  hit.addEventListener("pointermove", ev => {
+    const rect = svg.getBoundingClientRect(), px = ev.clientX - rect.left;
+    const x = xsAll.reduce((a, b) => Math.abs(X.s(b) - px) < Math.abs(X.s(a) - px) ? b : a);
+    cross.setAttribute("x1", X.s(x)); cross.setAttribute("x2", X.s(x)); cross.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("div", { cls: "h", text: `${header[xi]} = ${fmt(x)}` }));
+    for (const s of series) {
+      const p = s.points.find(q => q.x === x);
+      if (!p) continue;
+      const line = el("div", {}, tip); el("i", { style: `background:${s.color}` }, line); line.append(s.name); el("b", { text: fmt(p.y) }, line);
+    }
+    tip.style.display = "block";
+    const left = X.s(x) + 14 + tip.offsetWidth > w ? X.s(x) - 14 - tip.offsetWidth : X.s(x) + 14;
+    tip.style.left = left + "px"; tip.style.top = (ev.clientY - rect.top - 10) + "px";
+  });
+  hit.addEventListener("pointerleave", () => { cross.setAttribute("visibility", "hidden"); tip.style.display = "none"; });
+}
+new ResizeObserver(() => { if ($("benchTab").classList.contains("active")) drawChart(); }).observe($("chartWrap"));
+
+// ---------------------------------------------------------------- branch tree of a trace
+// A trace holds the statements of a run in their order (branchBench --trace, with --trace_timing their times). Replayed, it
+// gives the tree of branches as it grew: each branch with its fork, its changes, the queries that read it, its drop and merges.
+const tree = { path: null, next: 0, size: 0, epochs: [], epoch: 0, k: -1, playing: false, live: false, hovered: null, pinned: null,
+               view: { x: 0, y: 0, k: 1 }, drawn: null, note: null, label: null, loading: 0 };
+const TIMING = /\s--\s*at ([\d.]+) ms(?:, took ([\d.]+) ms)?\s*$/;
+const NAME = String.raw`("(?:[^"]|"")+"|[\w$]+)`;
+const canon = raw => { const n = raw.startsWith('"') ? raw.slice(1, -1).replace(/""/g, '"') : raw; return n.toLowerCase() === "master" ? "main" : n; };
+
+function newEpoch(label) {
+  const root = { id: "main", name: "main", parent: null, created: -1, dropped: null, merges: [], changes: [], reads: [], children: [], depth: 0 };
+  return { label, events: [], nodes: new Map([["main", root]]), current: new Map([["main", "main"]]), generations: new Map(), tables: new Set() };
+}
+const currentEpoch = () => tree.epochs[tree.epochs.length - 1];
+
+function nodeOf(e, raw, at) {
+  const name = canon(raw);
+  const id = e.current.get(name);
+  if (id) return e.nodes.get(id);
+  return addNode(e, name, e.nodes.get("main"), at); // a branch the trace did not create: below main
+}
+function addNode(e, name, parent, at) {
+  const generation = (e.generations.get(name) || 0) + 1; // a name may come back after a drop
+  e.generations.set(name, generation);
+  const node = { id: generation > 1 ? `${name}·${generation}` : name, name, parent: parent ? parent.id : null, created: at, dropped: null,
+                 merges: [], changes: [], reads: [], children: [], depth: parent ? parent.depth + 1 : 0 };
+  e.nodes.set(node.id, node);
+  e.current.set(name, node.id);
+  if (parent) parent.children.push(node.id);
+  return node;
+}
+function aliveAt(e, node, at) { return node.created <= at && (node.dropped === null || node.dropped > at); }
+function descendantsOf(e, node) {
+  const out = [];
+  const walk = n => { for (const c of n.children) { const child = e.nodes.get(c); out.push(child); walk(child); } };
+  walk(node);
+  return out;
+}
+
+function parseTraceLine(raw) {
+  let line = raw.trimEnd();
+  if (!line.trim()) return;
+  let at = null, took = null;
+  const t = TIMING.exec(line);
+  if (t) { at = +t[1]; took = t[2] !== undefined ? +t[2] : null; line = line.slice(0, t.index); }
+  let outside = false;
+  if (line.startsWith("-- outside SQL: ")) { outside = true; line = line.slice(16); }
+  else if (line.startsWith("--")) {
+    const text = line.replace(/^--\s*/, "");
+    const label = /^database:\s*(.*)$/.exec(text);
+    if (label) tree.label = label[1]; else tree.note = text;
+    return;
+  }
+  applyStatement(line.trim(), at, took, outside);
+}
+
+function applyStatement(sql, at, took, outside) {
+  let m = /^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")+"|[\w$]+)/i.exec(sql);
+  if (!tree.epochs.length || (m && currentEpoch().tables.has(canon(m[1]))) || (m && tree.label)) {
+    tree.epochs.push(newEpoch(tree.label || `database ${tree.epochs.length + 1}`));
+    tree.label = null;
+  }
+  const e = currentEpoch();
+  if (m) e.tables.add(canon(m[1]));
+  const ev = { i: e.events.length, at, took, text: sql, outside, note: tree.note, kind: "other", nodes: [] };
+  tree.note = null;
+  const name = NAME;
+  if ((m = new RegExp(String.raw`^CREATE\s+BRANCH\s+${name}\s+FROM\s+${name}`, "i").exec(sql))) {
+    const parent = nodeOf(e, m[2], ev.i), node = addNode(e, canon(m[1]), parent, ev.i);
+    ev.kind = "fork"; ev.nodes = [node.id];
+  } else if ((m = new RegExp(String.raw`^DROP\s+BRANCH\s+(?:IF\s+EXISTS\s+)?${name}(\s+CASCADE)?`, "i").exec(sql))) {
+    const node = e.nodes.get(e.current.get(canon(m[1])));
+    if (node) {
+      for (const n of [node, ...(m[2] ? descendantsOf(e, node) : [])]) if (n.dropped === null) { n.dropped = ev.i; if (e.current.get(n.name) === n.id) e.current.delete(n.name); }
+      ev.nodes = [node.id];
+    }
+    ev.kind = "drop";
+  } else if ((m = new RegExp(String.raw`^MERGE\s+BRANCH\s+${name}\s+INTO\s+${name}`, "i").exec(sql))) {
+    const source = nodeOf(e, m[1], ev.i), target = nodeOf(e, m[2], ev.i);
+    source.merges.push({ i: ev.i, target: target.id });
+    target.changes.push({ i: ev.i, text: sql, took, from: source.id });
+    ev.kind = "merge"; ev.nodes = [source.id, target.id];
+  } else if ((m = new RegExp(String.raw`^(?:UPDATE|DELETE\s+FROM|INSERT\s+INTO|ALTER\s+TABLE|COPY)\s+${name}(?:\s+VERSION\s+${name})?`, "i").exec(sql))) {
+    const node = nodeOf(e, m[2] || "main", ev.i);
+    node.changes.push({ i: ev.i, text: sql, took, outside });
+    ev.kind = "change"; ev.nodes = [node.id];
+  } else if (/^(SELECT|WITH|EXPLAIN)\b/i.test(sql)) {
+    const read = new Set();
+    const re = new RegExp(String.raw`VERSION\s+(?:\(([^)]*)\)|ALL(?:\s+(?:DESCENDANTS|LEAVES)\s+OF\s+${name})?|${name})`, "gi");
+    for (const v of sql.matchAll(re)) {
+      if (v[1]) v[1].split(",").forEach(x => x.trim() && read.add(nodeOf(e, x.trim(), ev.i)));
+      else if (v[3]) read.add(nodeOf(e, v[3], ev.i));
+      else {
+        const root = v[2] ? nodeOf(e, v[2], ev.i) : e.nodes.get("main");
+        for (const n of (v[2] ? descendantsOf(e, root) : [root, ...descendantsOf(e, root)])) if (aliveAt(e, n, ev.i)) read.add(n);
+      }
+    }
+    if (!read.size && /\bFROM\b/i.test(sql)) read.add(e.nodes.get("main"));
+    for (const n of read) n.reads.push(ev.i);
+    ev.kind = "read"; ev.nodes = [...read].map(n => n.id);
+  }
+  e.events.push(ev);
+}
+
+async function loadTraces(select) {
+  const files = await api("/api/traces").catch(() => []);
+  const box = $("trace"), current = box.value;
+  files.sort((a, b) => (a.path.startsWith("runs/") === b.path.startsWith("runs/") ? b.mtime - a.mtime : a.path.startsWith("runs/") ? -1 : 1));
+  box.replaceChildren(el("option", { value: "", text: files.length ? "choose a trace…" : "no traces: start a run" }));
+  const groups = new Map();
+  for (const f of files) { const dir = f.path.slice(0, f.path.lastIndexOf("/")); if (!groups.has(dir)) groups.set(dir, []); groups.get(dir).push(f); }
+  for (const [dir, list] of groups) {
+    const og = el("optgroup", { label: dir }, box);
+    for (const f of list) el("option", { value: f.path, text: f.path.slice(dir.length + 1) }, og);
+  }
+  const want = select || current;
+  if (files.some(f => f.path === want)) box.value = want;
+}
+
+async function openTrace(path, live) {
+  if (!path) return;
+  const token = ++tree.loading;
+  Object.assign(tree, { path, next: 0, size: 0, epochs: [], epoch: 0, k: -1, playing: false, live, hovered: null, pinned: null, drawn: null, note: null, label: null });
+  $("trace").value = path;
+  $("treePlay").textContent = "▶";
+  await pullTrace(token);
+  if (token !== tree.loading) return;
+  tree.epoch = Math.max(0, tree.epochs.length - 1);
+  fillEpochs();
+  tree.k = live && $("treeFollow").checked ? lastEvent() : -1;
+  treePace();
+  treeDraw(true);
+  if (!live && tree.k < 0) treePlayback(true);
+}
+// the lines of the trace that are new since the last call
+async function pullTrace(token) {
+  do {
+    const r = await api(`/api/trace?path=${encodeURIComponent(tree.path)}&from=${tree.next}`).catch(() => null);
+    if (!r || token !== tree.loading) return false;
+    if (!r.text) { tree.size = r.size; return false; }
+    for (const line of r.text.split("\n")) parseTraceLine(line);
+    tree.next = r.next; tree.size = r.size;
+  } while (tree.next < tree.size);
+  return true;
+}
+async function followTrace() {
+  if (!tree.live || !tree.path) return;
+  const token = tree.loading, before = tree.epochs.length, atEnd = tree.k >= lastEvent();
+  if (await pullTrace(token)) {
+    if (tree.epochs.length !== before) { fillEpochs(); if ($("treeFollow").checked) tree.epoch = tree.epochs.length - 1; }
+    if ($("treeFollow").checked && (atEnd || tree.epoch === tree.epochs.length - 1)) tree.k = lastEvent();
+    treeDraw();
+  }
+}
+function fillEpochs() {
+  $("epoch").replaceChildren(...tree.epochs.map((e, i) => el("option", { value: i, text: `${e.label} · ${e.events.length} statements` })));
+  $("epoch").value = tree.epoch;
+  $("epoch").style.display = tree.epochs.length > 1 ? "" : "none";
+}
+const lastEvent = () => (tree.epochs[tree.epoch] ? tree.epochs[tree.epoch].events.length - 1 : -1);
+
+// positions: a tidy tree (each subtree as close to its left sibling as their contours allow, a parent over the middle of its
+// children), then top-down, left to right (deep trees) or on circles (wide ones)
+function treeLayout(e) {
+  const showDropped = $("showDropped").checked;
+  const rel = new Map(); // the offset of a node from its parent
+  let height = 0;
+  const contour = id => {
+    const n = e.nodes.get(id);
+    height = Math.max(height, n.depth);
+    const kids = n.children.filter(c => showDropped || e.nodes.get(c).dropped === null);
+    if (!kids.length) return { left: [0], right: [0] };
+    let left = [], right = [];
+    const offsets = [];
+    kids.forEach((c, i) => {
+      const sub = contour(c);
+      let shift = 0;
+      if (i) {
+        shift = -Infinity;
+        for (let d = 0; d < Math.min(right.length, sub.left.length); d++) shift = Math.max(shift, right[d] - sub.left[d] + 1);
+      }
+      offsets.push(shift);
+      for (let d = 0; d < sub.left.length; d++) {
+        left[d] = d < left.length ? Math.min(left[d], sub.left[d] + shift) : sub.left[d] + shift;
+        right[d] = d < right.length ? Math.max(right[d], sub.right[d] + shift) : sub.right[d] + shift;
+      }
+    });
+    const mid = (offsets[0] + offsets[offsets.length - 1]) / 2;
+    kids.forEach((c, i) => rel.set(c, offsets[i] - mid));
+    return { left: [0, ...left.map(x => x - mid)], right: [0, ...right.map(x => x - mid)] };
+  };
+  const root = contour("main");
+  const width = Math.max(...root.right) - Math.min(...root.left) + 1;
+  const pos = new Map();
+  const place = (id, u) => {
+    const n = e.nodes.get(id);
+    pos.set(id, { u, depth: n.depth });
+    for (const c of n.children) if (rel.has(c)) place(c, u + rel.get(c));
+  };
+  place("main", -Math.min(...root.left));
+  let mode = $("treeLayout").value;
+  if (mode === "auto") mode = width > 4 * (height + 1) && width > 24 ? "radial" : height + 1 > width ? "right" : "down";
+  for (const p of pos.values()) {
+    if (mode === "radial") {
+      const angle = 2 * Math.PI * p.u / width - Math.PI / 2, r = p.depth * Math.max(60, width * 22 / (2 * Math.PI) / Math.max(1, height));
+      p.x = r * Math.cos(angle); p.y = r * Math.sin(angle);
+    } else if (mode === "right") { p.x = p.depth * 64; p.y = p.u * 22; }
+    else { p.x = p.u * 24; p.y = p.depth * 56; }
+  }
+  return { pos, mode };
+}
+
+function treeDraw(refit) {
+  const e = tree.epochs[tree.epoch];
+  const empty = $("treeEmpty");
+  if (!e) {
+    ["tEdges", "tMerges", "tNodes", "tHalos"].forEach(id => $(id).replaceChildren());
+    tree.drawn = null; $("inspector").style.display = "none"; empty.textContent = tree.path ? "the trace has no statements yet" : "Choose a trace, or start a branchBench run: its branches grow here."; showTreeStatus(); return; }
+  empty.textContent = "";
+  const key = `${tree.path}|${tree.epoch}|${e.nodes.size}|${$("treeLayout").value}|${$("showDropped").checked}`;
+  if (!tree.drawn || tree.drawn.key !== key) {
+    const { pos, mode } = treeLayout(e);
+    const edges = $("tEdges"), merges = $("tMerges"), nodes = $("tNodes");
+    edges.replaceChildren(); merges.replaceChildren(); nodes.replaceChildren();
+    const els = new Map();
+    const labels = pos.size <= 60;
+    for (const [id, p] of pos) {
+      const n = e.nodes.get(id);
+      let edge = null;
+      if (n.parent && pos.has(n.parent)) {
+        const q = pos.get(n.parent);
+        const d = mode === "radial" ? `M${q.x},${q.y} L${p.x},${p.y}`
+                : mode === "right" ? `M${q.x},${q.y} C${(q.x + p.x) / 2},${q.y} ${(q.x + p.x) / 2},${p.y} ${p.x},${p.y}`
+                : `M${q.x},${q.y} C${q.x},${(q.y + p.y) / 2} ${p.x},${(q.y + p.y) / 2} ${p.x},${p.y}`;
+        edge = el("svg:path", { d, cls: "tedge" }, edges);
+      }
+      const g = el("svg:g", { cls: "tnode" + (id === "main" ? " root" : ""), transform: `translate(${p.x},${p.y})` }, nodes);
+      g.dataset.id = id;
+      const dot = el("svg:circle", { r: id === "main" ? 7 : 4.5, cls: "dot" }, g);
+      el("svg:circle", { r: 10, cls: "hit" }, g);
+      if (labels || id === "main") el("svg:text", { x: 8, y: -7, text: n.name }, g);
+      els.set(id, { g, dot, edge, p });
+    }
+    const mergeEls = [];
+    for (const n of e.nodes.values()) for (const m of n.merges) {
+      const s = pos.get(n.id), t = pos.get(m.target);
+      if (!s || !t) continue;
+      mergeEls.push({ i: m.i, path: el("svg:path", { d: treeArc(s, t), cls: "tmerge", "marker-end": "url(#tarrow)" }, merges) });
+    }
+    tree.drawn = { key, els, mergeEls, mode };
+    $("treeSlider").max = e.events.length - 1;
+    if (refit || !tree.view.fitted || !tree.view.user) treeFit(); // a growing tree stays in view until the user pans or zooms
+  }
+  $("treeSlider").max = e.events.length - 1;
+  $("treeSlider").value = tree.k;
+  treeFrame();
+}
+
+function treeArc(s, t) {
+  const dx = t.x - s.x, dy = t.y - s.y, len = Math.hypot(dx, dy) || 1, bend = Math.min(80, len * 0.3);
+  const mx = (s.x + t.x) / 2 - dy / len * bend, my = (s.y + t.y) / 2 + dx / len * bend;
+  const ex = t.x - (t.x - mx) / (Math.hypot(t.x - mx, t.y - my) || 1) * 9, ey = t.y - (t.y - my) / (Math.hypot(t.x - mx, t.y - my) || 1) * 9;
+  return `M${s.x},${s.y} Q${mx},${my} ${ex},${ey}`;
+}
+
+// the state at statement k: which branches exist, which are dropped or merged, what the current statement touches
+function treeFrame() {
+  const e = tree.epochs[tree.epoch], d = tree.drawn;
+  if (!e || !d) return;
+  const k = tree.k;
+  const focus = tree.hovered || tree.pinned;
+  const path = new Set();
+  for (let id = focus; id; id = e.nodes.get(id).parent) path.add(id);
+  for (const [id, x] of d.els) {
+    const n = e.nodes.get(id);
+    const visible = n.created <= k;
+    x.g.style.display = visible ? "" : "none";
+    if (x.edge) { x.edge.style.display = visible ? "" : "none"; }
+    if (!visible) continue;
+    const dropped = n.dropped !== null && n.dropped <= k, merged = n.merges.some(m => m.i <= k);
+    const changes = n.changes.filter(c => c.i <= k).length;
+    x.g.classList.toggle("dropped", dropped);
+    x.g.classList.toggle("merged", merged);
+    x.g.classList.toggle("path", path.has(id) && id !== focus);
+    x.g.classList.toggle("hovered", id === tree.hovered);
+    x.g.classList.toggle("pinned", id === tree.pinned);
+    if (id !== "main") x.dot.setAttribute("r", (4 + Math.min(4, Math.sqrt(changes))).toFixed(1));
+    if (x.edge) { x.edge.classList.toggle("dropped", dropped); x.edge.classList.toggle("path", path.has(id) && path.has(n.parent)); }
+  }
+  for (const m of d.mergeEls) m.path.style.display = m.i <= k ? "" : "none";
+  const halos = $("tHalos");
+  halos.replaceChildren();
+  const ev = e.events[k];
+  if (ev) for (const id of ev.nodes.slice(0, 64)) {
+    const x = d.els.get(id);
+    if (x) el("svg:circle", { cx: x.p.x, cy: x.p.y, r: 11 * (d.grow || 1), cls: "halo " + ev.kind }, halos);
+  }
+  showTreeStatus();
+  treeInspect();
+}
+
+function showTreeStatus() {
+  const e = tree.epochs[tree.epoch];
+  if (!e) { $("treeCount").textContent = ""; $("treeStatement").textContent = ""; return; }
+  const k = tree.k;
+  let living = 0, dropped = 0, merged = 0;
+  for (const n of e.nodes.values()) {
+    if (n.id === "main" || n.created > k) continue;
+    if (n.dropped !== null && n.dropped <= k) dropped++; else living++;
+    if (n.merges.some(m => m.i <= k)) merged++;
+  }
+  const ev = e.events[k];
+  $("treeCount").textContent = `${k + 1}/${e.events.length}` + (ev && ev.at !== null ? ` · ${fmtMs(ev.at)}` : "") +
+    ` · ${living} branches` + (dropped ? `, ${dropped} dropped` : "") + (merged ? `, ${merged} merged` : "") + (tree.live ? " · live" : "");
+  $("treeStatement").textContent = ev ? (ev.note ? `-- ${ev.note}  ` : "") + (ev.outside ? "(outside SQL) " : "") + ev.text + (ev.took !== null ? `  · ${fmtMs(ev.took)}` : "") : "the empty database";
+}
+const fmtMs = ms => ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : ms >= 10 ? ms.toFixed(1) + " ms" : ms.toFixed(3) + " ms";
+
+// the inspector: what the branch under the pointer (or the one clicked) has seen until the current statement
+function treeInspect() {
+  const box = $("inspector"), e = tree.epochs[tree.epoch], id = tree.hovered || tree.pinned;
+  const n = e && id ? e.nodes.get(id) : null;
+  if (!n || n.created > tree.k) { box.style.display = "none"; return; }
+  const k = tree.k, at = i => e.events[i] && e.events[i].at !== null ? ` at ${fmtMs(e.events[i].at)}` : ` (statement ${i + 1})`;
+  box.replaceChildren();
+  el("h4", { text: n.name + (id === tree.pinned ? "  📌" : "") }, box);
+  const state = [];
+  if (n.parent) state.push(`forked from ${e.nodes.get(n.parent).name}${at(n.created)}`);
+  for (const m of n.merges) if (m.i <= k) state.push(`merged into ${e.nodes.get(m.target).name}${at(m.i)}`);
+  if (n.dropped !== null && n.dropped <= k) state.push(`dropped${at(n.dropped)}`);
+  el("div", { cls: "sub", text: state.join(" · ") || "the root" }, box);
+  // own changes, then those it inherited: of each ancestor, the changes before the fork of the next branch on the path
+  const own = n.changes.filter(c => c.i <= k);
+  el("div", { cls: "sec", text: `its changes (${own.length}), the newest first` }, box);
+  inspectList(box, own.slice().reverse(), null);
+  const inherited = [];
+  let child = n;
+  const chain = [];
+  for (let p = n.parent ? e.nodes.get(n.parent) : null; p; child = p, p = p.parent ? e.nodes.get(p.parent) : null) {
+    const before = p.changes.filter(c => c.i < child.created);
+    chain.push(`${p.name} (${before.length})`);
+    inherited.push(...before.map(c => ({ ...c, who: p.name })));
+  }
+  if (chain.length) {
+    el("div", { cls: "sec", text: `inherited (${inherited.length})` }, box);
+    el("div", { cls: "chain", text: "← " + chain.join(" ← ") }, box);
+    inspectList(box, inherited.sort((a, b) => b.i - a.i), "inherited");
+  }
+  const reads = n.reads.filter(i => i <= k);
+  if (reads.length) {
+    el("div", { cls: "sec", text: `read by ${reads.length} quer${reads.length === 1 ? "y" : "ies"}` }, box);
+    inspectList(box, reads.slice(-3).reverse().map(i => e.events[i]), null);
+  }
+  box.style.display = "block";
+}
+function inspectList(box, items, cls) {
+  const ol = el("ol", {}, box);
+  for (const c of items.slice(0, 12)) {
+    const li = el("li", { cls: cls || "" }, ol);
+    if (c.took != null) el("span", { cls: "ms", text: fmtMs(c.took) }, li);
+    if (c.who) el("span", { cls: "who", text: c.who + ": " }, li);
+    li.append((c.outside ? "(outside SQL) " : "") + c.text);
+  }
+  if (items.length > 12) el("li", { cls: "inherited", text: `… ${items.length - 12} more` }, ol);
+}
+
+// playing the statements
+let playTimer = null, playCarry = 0, playLast = 0;
+function treePlayback(on) {
+  tree.playing = on;
+  $("treePlay").textContent = on ? "⏸" : "▶";
+  cancelAnimationFrame(playTimer);
+  if (!on) return;
+  if (tree.k >= lastEvent()) tree.k = -1;
+  playLast = performance.now(); playCarry = 0;
+  const step = now => {
+    if (!tree.playing) return;
+    playCarry += (now - playLast) / 1000 * Number($("treeSpeed").value); playLast = now;
+    const n = Math.floor(playCarry);
+    if (n > 0) {
+      playCarry -= n;
+      tree.k = Math.min(lastEvent(), tree.k + n);
+      $("treeSlider").value = tree.k;
+      treeFrame();
+      if (tree.k >= lastEvent() && !tree.live) { treePlayback(false); return; }
+    }
+    playTimer = requestAnimationFrame(step);
+  };
+  playTimer = requestAnimationFrame(step);
+}
+$("treePlay").onclick = () => treePlayback(!tree.playing);
+$("treeStart").onclick = () => { treePlayback(false); tree.k = -1; $("treeSlider").value = -1; treeFrame(); };
+$("treeEnd").onclick = () => { treePlayback(false); tree.k = lastEvent(); $("treeSlider").value = tree.k; treeFrame(); };
+$("treeSlider").oninput = () => { treePlayback(false); tree.k = Number($("treeSlider").value); treeFrame(); };
+$("trace").onchange = () => openTrace($("trace").value, !!bench.jobs.find(j => j.status === "running" && j.trace === $("trace").value));
+$("epoch").onchange = () => { treePlayback(false); tree.epoch = Number($("epoch").value); tree.k = -1; tree.drawn = null; tree.hovered = tree.pinned = null; treePace(); treeDraw(true); treePlayback(true); };
+// a speed at which the database grows in about 15 seconds
+function treePace() {
+  const n = lastEvent() + 1, options = [...$("treeSpeed").options].map(o => Number(o.value));
+  $("treeSpeed").value = options.find(v => v >= n / 15) || options[options.length - 1];
+}
+$("treeLayout").onchange = () => { tree.drawn = null; treeDraw(true); };
+$("showDropped").onchange = () => { tree.drawn = null; treeDraw(true); };
+$("reloadTraces").onclick = () => loadTraces();
+document.querySelectorAll(".seg button").forEach(b => b.onclick = () => {
+  document.querySelectorAll(".seg button").forEach(x => x.classList.toggle("active", x === b));
+  document.querySelectorAll("#chartPanel .view").forEach(v => v.classList.toggle("active", v.id === b.dataset.view));
+  if (b.dataset.view === "resultsView") drawChart(); else treeFit();
+});
+
+// hover and click, panning and zooming
+const treeSvg = $("treeSvg");
+// zoomed out, the bubbles and their names shrink less than the tree, so that they stay visible
+function treeApply() {
+  $("treeViewport").setAttribute("transform", `translate(${tree.view.x},${tree.view.y}) scale(${tree.view.k})`);
+  const grow = Math.max(1, 1 / Math.sqrt(tree.view.k));
+  if (tree.drawn && tree.drawn.grow !== grow) {
+    tree.drawn.grow = grow;
+    for (const x of tree.drawn.els.values()) x.g.setAttribute("transform", `translate(${x.p.x},${x.p.y}) scale(${grow})`);
+    for (const h of $("tHalos").children) h.setAttribute("r", 11 * grow);
+  }
+}
+function treeFit() {
+  const d = tree.drawn, w = treeSvg.clientWidth, h = treeSvg.clientHeight;
+  if (!d || !w) return;
+  const ps = [...d.els.values()].map(x => x.p);
+  const minX = Math.min(...ps.map(p => p.x)) - 20, maxX = Math.max(...ps.map(p => p.x)) + 60;
+  const minY = Math.min(...ps.map(p => p.y)) - 24, maxY = Math.max(...ps.map(p => p.y)) + 24;
+  const right = tree.hovered || tree.pinned ? 360 : 0;
+  const k = Math.min(1.8, Math.max(0.05, Math.min((w - 40 - right) / (maxX - minX || 1), (h - 70) / (maxY - minY || 1))));
+  tree.view = { k, x: (w - right - (maxX - minX) * k) / 2 - minX * k, y: (h - 30 - (maxY - minY) * k) / 2 - minY * k, fitted: true, user: false };
+  treeApply();
+}
+$("treeFit").onclick = treeFit;
+new ResizeObserver(() => { if (tree.view.fitted && $("benchTab").classList.contains("active")) treeFit(); }).observe($("treeWrap"));
+let treeDrag = null;
+treeSvg.addEventListener("pointerover", ev => {
+  const g = ev.target.closest && ev.target.closest(".tnode");
+  if (g && g.dataset.id !== tree.hovered) { tree.hovered = g.dataset.id; treeFrame(); }
+});
+treeSvg.addEventListener("pointerout", ev => {
+  const g = ev.target.closest && ev.target.closest(".tnode");
+  if (g && !(ev.relatedTarget && ev.relatedTarget.closest && ev.relatedTarget.closest(".tnode") === g)) { tree.hovered = null; treeFrame(); }
+});
+treeSvg.addEventListener("pointerdown", ev => {
+  if (ev.button !== 0) return;
+  const g = ev.target.closest && ev.target.closest(".tnode");
+  treeDrag = { x: ev.clientX, y: ev.clientY, vx: tree.view.x, vy: tree.view.y, node: g ? g.dataset.id : null, moved: false };
+  treeSvg.setPointerCapture(ev.pointerId);
+});
+treeSvg.addEventListener("pointermove", ev => {
+  if (!treeDrag) return;
+  if (Math.abs(ev.clientX - treeDrag.x) + Math.abs(ev.clientY - treeDrag.y) > 3) treeDrag.moved = true;
+  if (treeDrag.moved) { tree.view.user = true; treeSvg.classList.add("panning"); tree.view.x = treeDrag.vx + ev.clientX - treeDrag.x; tree.view.y = treeDrag.vy + ev.clientY - treeDrag.y; treeApply(); }
+});
+treeSvg.addEventListener("pointerup", () => {
+  const d = treeDrag; treeDrag = null; treeSvg.classList.remove("panning");
+  if (d && !d.moved) { tree.pinned = d.node && d.node !== tree.pinned ? d.node : null; treeFrame(); }
+});
+treeSvg.addEventListener("wheel", ev => {
+  ev.preventDefault();
+  const r = treeSvg.getBoundingClientRect(), mx = ev.clientX - r.left, my = ev.clientY - r.top, v = tree.view;
+  const k = Math.min(6, Math.max(0.03, v.k * Math.exp(-ev.deltaY * 0.0015)));
+  v.x = mx - (mx - v.x) * k / v.k; v.y = my - (my - v.y) * k / v.k; v.k = k; v.user = true;
+  treeApply();
+}, { passive: false });
+setInterval(followTrace, 1000);
+
+loadGraph();
+refreshBench();
+setInterval(() => { if ($("benchTab").classList.contains("active")) refreshBench(); }, 3000);
+</script>
+</body>
+</html>

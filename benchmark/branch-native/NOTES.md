@@ -164,6 +164,42 @@ morsel-driven (`foundations/Parallel.*`):
 * **Output control of `sql`**: `\o FILE`, `\t [on|off]`, `\r FILE`, `\set NAME VALUE` with `:NAME` and `:'NAME'` in
   statements. Statements of the shell run through `QueryCompiler::execute` (which gives the column names and the number of
   rows), except `SET`, which `compileAndExecute` handles.
+* **Web interface** (`web/server.py`, `web/index.html`): a bridge in Python's standard library that starts `pgserver`
+  (`PR_SET_PDEATHSIG`, so that it ends with the bridge), speaks the simple query protocol to it, one connection per
+  browser tab, and serves the page. The graph comes from `SHOW BRANCHES` and `SHOW MERGES` on a connection of its own;
+  each branch keeps a lane, its first child continues it. The gestures only write statements into the editor; a click in
+  a statement that reads a known table (after `FROM`, `JOIN` or a comma) sets that table's `VERSION`. Benchmarks run
+  one at a time as process groups (`branchBench` with whitelisted flags, without those that write files, or `run.sh`),
+  stopped by SIGTERM, then SIGKILL; a run's CSV lines are kept when it is stopped. The server listens on 127.0.0.1,
+  refuses other `Host` headers (DNS rebinding) and POSTs without `X-TardisDB: 1` (other sites' forms), and serves CSVs only
+  below `results/` and the runs directory. Checked in headless Chrome through the DevTools protocol: click, repeated
+  click, click into statements (one or two tables, `JOIN`), shift+click, ctrl+drag, ctrl+hover and click,
+  `Ctrl+Enter` on the statement at the cursor, a run started, stopped and plotted, light and dark.
+  Syntax highlighting: a transparent textarea over a `<pre>` with the same font, padding, wrapping and scrollbar, so that
+  both wrap at the same place (equal scroll heights checked with a line longer than the editor); a tokenizer of comments,
+  strings, quoted names, numbers, names and operators, which tells branches from other names by the keyword before them.
+  `pgserver` sends no error positions, so the page underlines the token that the message quotes ("found 'X'", "column
+  'X'") in the statement that failed (the statements split at semicolons outside strings and comments).
+  Branch tree: `branchBench --trace` now covers every mode (before: agentic only). Statements go through `execute()` and
+  `benchmark()`, which trace them after they ran; what a mode does without SQL (`load`, `updateRandom`, the updates,
+  deletes and inserts of verify, `createBranch` of fork) is traced as `-- outside SQL: ...`; each database of a run starts
+  with `-- database: <parameter>`; the clients of concurrent mode are not traced. `--trace_timing` ends a line with
+  `-- at T ms, took D ms`. The agentic traces are as before, with two more lines at the top (`CREATE TABLE` and the
+  load). The page parses a trace into databases (a new one at `-- database:` or a second `CREATE TABLE` of a table),
+  each with its branches (a name that comes back after `DROP BRANCH` is a new branch), their changes (`UPDATE`,
+  `DELETE`, `INSERT`, `ALTER TABLE`, `COPY`, `MERGE` into them), reads (`VERSION b`, `VERSION (a, b)`, `VERSION ALL
+  [DESCENDANTS|LEAVES] OF b`, `DIFF`), drops (`CASCADE` drops the descendants) and merges; the state at statement k
+  comes from the indexes of these events, without a replay. Layout: contours of the subtrees (a subtree as close to its
+  left sibling as the contours of both allow, a parent over the middle of its children), so that the candidates of the
+  rounds of beam pack beside the spine instead of each taking a column; radial when the tree is more than four times
+  as wide as it is deep, left to right when it is deeper than wide. The server reads a trace in pieces of complete
+  lines from a byte offset (`/api/trace?from=`), which the page follows every second while the run writes it.
+  Checked in headless Chrome: the paper's mcts, beam and bisect traces, an agentic run followed live from its first
+  statement to its merge, a verify run (outside-SQL changes, inherited changes in the inspector).
+* **branchBench read its results as `Numeric`**: `sum` and `count` now return nullable values, which branchBench cast
+  to `Numeric` and read garbage: every agentic topology failed its first check ("branch x1: sum 94172356288752,
+  expected 46100"); crossbranch and verify read their sums and counts the same way. `numberOf()` unwraps
+  `NullableValue` and takes `Numeric` or `Integer`; mcts, beam, bisect, crossbranch, verify and schema pass.
 * **Results**: `TupleStream` and `Print` take a lock around the callback (or `printf`) of a worker
   and count tuples in memory owned by the execution context instead of a stack slot of the query
   function.
@@ -807,8 +843,10 @@ connection.
 * **Databases**: `tardisdb` exists, others are created with `CREATE DATABASE` and dropped with `DROP
   DATABASE [IF EXISTS]` (not while a session uses them); connecting to another one is an error, as in
   PostgreSQL. Catalog (TardisDB has no `information_schema`): `SHOW DATABASES`, `SHOW TABLES`,
-  `SHOW BRANCHES`, `SHOW COLUMNS FROM t` (name, type as PostgreSQL names it, nullable, position in the
-  primary key).
+  `SHOW BRANCHES` (name and the branch it was forked from), `SHOW MERGES` (the source and target of
+  every pair merged so far, from the merge bases, of branches that still exist), `SHOW COLUMNS FROM t`
+  (name, type as PostgreSQL names it, nullable, position in the primary key). `pgserver -l FILE` loads
+  a snapshot as `tardisdb`.
 * **Engine interface**: `QueryCompiler::execute(query, db, branch, sink, described)` returns the
   columns of the result (names as in the select list, aggregates by their function), the rows returned
   or written (`ExecutionContext::affectedRows`, set by Insert, Update and Delete) and the statement tag.

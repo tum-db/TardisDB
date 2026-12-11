@@ -7,3 +7,4 @@ tables/
 # build dirs
 cmake-build-*/
 build*/
+results-web/
