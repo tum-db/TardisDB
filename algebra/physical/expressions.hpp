@@ -12,6 +12,7 @@
 #include "algebra/physical/Operator.hpp"
 #include "codegen/CodeGen.hpp"
 #include "foundations/InformationUnit.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlUtils.hpp"
 #include "sql/SqlType.hpp"
 #include "sql/SqlValues.hpp"
@@ -347,18 +348,12 @@ public:
 
     ~ArrayFunction() override { }
 
-    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override
-    {
-        std::vector<Sql::value_op_t> arguments;
-        std::vector<const Sql::Value *> pointers;
-        for (auto & argument : _arguments) {
-            arguments.push_back(argument->evaluate(values));
-            pointers.push_back(arguments.back().get());
-        }
-        return Sql::genArrayCall(_function, _arena, getType(), pointers);
-    }
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
 
 private:
+    /// f(x) or x ^ y of numbers, without the runtime of arrays; nullptr for other functions
+    Sql::value_op_t evaluateNumber(const iu_value_mapping_t & values);
+
     Native::Sql::Arrays::Function _function;
     std::vector<exp_op_t> _arguments;
     Native::Sql::Arrays::Arena * _arena; // of the query
@@ -375,6 +370,68 @@ public:
 
 private:
     std::vector<exp_op_t> _arguments;
+};
+
+/// lambda(a, b, ...): a call of the function compiled for the lambda (and its arguments of lambda type), or the lambda of the arguments left open; NULL if one of these lambdas is NULL
+class LambdaCall : public Expression {
+public:
+    LambdaCall(exp_op_t lambda, std::vector<exp_op_t> arguments, Sql::SqlType type);
+
+    ~LambdaCall() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+    /// Generates the announcement of the calls of this query whose lambdas are all among \p values (the tuples of the build side of a cross product, with at least \p calls tuples to join, if known)
+    static void announce(const iu_value_mapping_t & values, size_t calls);
+
+private:
+    struct Announced;
+
+    Sql::value_op_t call(const std::vector<llvm::Value *> & lambdas, const std::vector<Sql::value_op_t> & arguments);
+    Sql::value_op_t callInLambda(const Sql::Value & lambda, const std::vector<Sql::value_op_t> & arguments);
+    Sql::value_op_t bind(const std::vector<llvm::Value *> & lambdas, const std::vector<Sql::value_op_t> & arguments);
+
+    exp_op_t _lambda;
+    std::vector<exp_op_t> _arguments; // nullptr: left open
+    bool _partial = false;
+    Lambdas::CallSite * _site = nullptr;       // of the query
+    Lambdas::PartialSite * _partialSite = nullptr;
+    Native::Sql::Arrays::Arena * _arena = nullptr;
+};
+
+/// Generates code of a lambda: its calls of lambdas go through functions lambdaCallPrefix + signature, of (lambda, arena, arguments), which are replaced when the code is linked
+class LambdaScope {
+public:
+    LambdaScope();
+    ~LambdaScope();
+    LambdaScope(const LambdaScope &) = delete;
+    LambdaScope & operator =(const LambdaScope &) = delete;
+private:
+    bool _previous;
+};
+
+constexpr const char * lambdaCallPrefix = "tardisdb_call_";
+
+/// The generated code of a lambda: its parameters by their attributes, to (result, NULL indicator)
+void genLambda(llvm::Function & function, const std::vector<iu_p_t> & parameters, Expression & body);
+
+/// \returns The type of the function of a lambda (see Lambdas::Lambda)
+llvm::FunctionType * lambdaFunctionType(const std::vector<Sql::SqlType> & parameters, Sql::SqlType result);
+
+/// Values computed once, which the body reads as attributes
+class Let : public Expression {
+public:
+    Let(std::vector<std::pair<iu_p_t, exp_op_t>> values, exp_op_t body) :
+            Expression(body->getType()), _values(std::move(values)), _body(std::move(body))
+    { }
+
+    ~Let() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+private:
+    std::vector<std::pair<iu_p_t, exp_op_t>> _values;
+    exp_op_t _body;
 };
 
 /// random(): a call of a generator per thread, seeded once from the system

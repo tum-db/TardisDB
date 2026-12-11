@@ -30,7 +30,20 @@ bool reachesParallelSink(const Operator & source)
     return false;
 }
 
-bool fromParallelSource(Operator * input)
+bool probesCrossProduct(const Operator & source)
+{
+    const Operator * from = &source;
+    for (Operator * op = source.getParent(); op != nullptr; from = op, op = op->getParent()) {
+        auto * join = dynamic_cast<HashJoin *>(op);
+        if (join != nullptr && join->probeSide() == from && join->isCrossProduct()) return true;
+        if (join == nullptr && dynamic_cast<Select *>(op) == nullptr && dynamic_cast<Map *>(op) == nullptr) return false;
+        if (join != nullptr && join->probeSide() != from) return false;
+    }
+    return false;
+}
+
+/// \returns The operator whose tuples \p input passes on, below selections, maps and probes
+static Operator * sourceOf(Operator * input)
 {
     Operator * op = input;
     for (;;) {
@@ -39,12 +52,27 @@ bool fromParallelSource(Operator * input)
         } else if (auto * join = dynamic_cast<HashJoin *>(op)) {
             op = join->probeSide();
         } else {
-            break;
+            return op;
         }
     }
-    auto * scan = dynamic_cast<TableScan *>(op);
-    auto * window = dynamic_cast<Window *>(op);
-    return (scan != nullptr && scan->runsParallel()) || (window != nullptr && window->emitsParallel());
+}
+
+size_t sourceTuples(Operator * input)
+{
+    auto * scan = dynamic_cast<TableScan *>(sourceOf(input));
+    return scan != nullptr ? scan->tableSize() : 0;
+}
+
+bool fromParallelScan(Operator * input)
+{
+    auto * scan = dynamic_cast<TableScan *>(sourceOf(input));
+    return scan != nullptr && scan->runsParallel();
+}
+
+bool fromParallelSource(Operator * input)
+{
+    auto * window = dynamic_cast<Window *>(sourceOf(input));
+    return fromParallelScan(input) || (window != nullptr && window->emitsParallel());
 }
 
 } // end namespace Physical

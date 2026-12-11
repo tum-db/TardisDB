@@ -95,12 +95,19 @@ SqlType getDoubleTy(bool nullable)
 
 SqlType getArrayTy(SqlType elementType, bool nullable)
 {
-    if (elementType.typeID == TypeID::ArrayID || elementType.typeID == TypeID::UnknownID) {
+    if (elementType.typeID == TypeID::ArrayID || elementType.typeID == TypeID::LambdaID || elementType.typeID == TypeID::UnknownID) {
         throw InvalidOperationException("no array of type " + getName(toNotNullableTy(elementType)));
     }
     SqlType type(TypeID::ArrayID, nullable);
     type.length = elementType.length; // also the numeric layout
     type.padding[0] = static_cast<uint8_t>(elementType.typeID);
+    return type;
+}
+
+SqlType getLambdaTy(uint32_t signature, bool nullable)
+{
+    SqlType type(TypeID::LambdaID, nullable);
+    type.length = signature;
     return type;
 }
 
@@ -162,6 +169,9 @@ std::string getName(SqlType type)
             break;
         case TypeID::ArrayID:
             signature = "Array<" + getName(toNotNullableTy(getElementTy(type))) + ">";
+            break;
+        case TypeID::LambdaID:
+            signature = "Lambda<" + std::to_string(type.length) + ">";
             break;
         default:
             throw NotImplementedException("getName()");
@@ -231,6 +241,7 @@ static llvm::Type * createLLVMTy(const SqlType & type, const std::string & name)
             return structType;
         }
         case TypeID::NumericID:
+        case TypeID::LambdaID: // the address of the lambda
             return llvm::Type::getInt64Ty(context);
         case TypeID::DateID:
             return llvm::Type::getInt32Ty(context);

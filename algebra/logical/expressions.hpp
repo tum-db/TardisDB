@@ -451,6 +451,48 @@ public:
     }
 };
 
+/// lambda(a, b, ...): calls the lambda; with arguments left open (nullptr), the lambda of them
+class LambdaCall : public Expression {
+public:
+    exp_op_t _lambda;
+    std::vector<exp_op_t> _arguments;
+    Sql::SqlType _type;
+
+    LambdaCall(exp_op_t lambda, std::vector<exp_op_t> arguments, Sql::SqlType type) :
+            _lambda(std::move(lambda)), _arguments(std::move(arguments)), _type(type)
+    { }
+
+    ~LambdaCall() override { }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _type;
+    }
+};
+
+/// An expression over values computed once: the body reads each of them as its attribute
+class Let : public Expression {
+public:
+    std::vector<std::unique_ptr<InformationUnit>> _attributes;
+    std::vector<exp_op_t> _values;
+    exp_op_t _body;
+
+    Let(std::vector<std::unique_ptr<InformationUnit>> attributes, std::vector<exp_op_t> values, exp_op_t body) :
+            _attributes(std::move(attributes)), _values(std::move(values)), _body(std::move(body))
+    { }
+
+    ~Let() override { }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _body->getType();
+    }
+};
+
 class ExpressionVisitor {
 public:
     void visit(Expression & exp)
@@ -474,6 +516,8 @@ public:
     virtual void visit(ArrayFunction & exp) = 0;
     virtual void visit(Random & exp) = 0;
     virtual void visit(Coalesce & exp) = 0;
+    virtual void visit(LambdaCall & exp) = 0;
+    virtual void visit(Let & exp) = 0;
 };
 
 } // end namespace Expressions

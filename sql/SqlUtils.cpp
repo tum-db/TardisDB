@@ -1,8 +1,11 @@
 #include "sql/SqlUtils.hpp"
 
+#include <cstdio>
+
 #include "codegen/LLVMCompat.hpp"
 
 #include "foundations/LegacyTypes.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlValues.hpp"
 #include "utils/general.hpp"
 
@@ -90,6 +93,11 @@ static void genPrintTimestampCall(Value & sqlValue)
         codeGen.CreateCall(&printText, type, sqlValue.getLLVMValue());
     }
 
+static void printLambda(const Lambdas::Lambda * lambda)
+{
+    std::printf("%s", Lambdas::text(lambda).c_str());
+}
+
 static void genPrintAvailableValue(Value & sqlValue)
 {
     using namespace Functions;
@@ -133,6 +141,12 @@ static void genPrintAvailableValue(Value & sqlValue)
         case SqlType::TypeID::TextID:
             genPrintTextCall(sqlValue);
             break;
+        case SqlType::TypeID::LambdaID: {
+            auto & codeGen = getThreadLocalCodeGen();
+            llvm::FunctionType * type = llvm::FunctionType::get(codeGen->getVoidTy(), {codeGen->getInt64Ty()}, false);
+            codeGen.CreateCall(&printLambda, type, {sqlValue.getLLVMValue()});
+            break;
+        }
         default:
             unreachable();
     }

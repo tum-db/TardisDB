@@ -27,6 +27,9 @@ struct QueryContext {
     /// set while code is generated into a morsel function that several workers run
     bool parallelPipeline = false;
 
+    /// generates what the operators of the pipeline do at the end of each morsel, the operators nearest to the scan first
+    std::vector<std::function<void()>> morselEnd;
+
     /// the working tables of recursive queries, whose scans read the buffers of their Fixpoint (a FixpointState)
     std::unordered_map<const Table *, void *> workingTables;
 

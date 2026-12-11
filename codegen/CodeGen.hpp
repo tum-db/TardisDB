@@ -114,6 +114,7 @@ public:
 
     void addFunctionMapping(llvm::Function * func, void * funcPtr);
     void applyMapping(llvm::ExecutionEngine * ee);
+    const std::vector<std::pair<llvm::Function *, void *>> & getFunctionMapping() const { return functionMapping; }
 
 private:
     llvm::LLVMContext & context;

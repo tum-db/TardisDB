@@ -189,7 +189,7 @@ set(DB_LIB_SOURCE_FILES
 
 ### main library
 add_library(dblib ${DB_LIB_SOURCE_FILES})
-target_link_libraries(dblib semanticAnalyser LLVM dl pthread)
+target_link_libraries(dblib semanticAnalyser queryCompiler LLVM dl pthread)
 if(INTERVAL_VISIBILITY)
 	target_compile_definitions(dblib PUBLIC -D INTERVAL_VISIBILITY=1)
 endif(INTERVAL_VISIBILITY)

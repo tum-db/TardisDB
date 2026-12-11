@@ -15,7 +15,7 @@ bool TableTarget::supports(const std::vector<Sql::SqlType> & types)
     using ID = Sql::SqlType::TypeID;
     for (const Sql::SqlType & type : types) {
         const ID id = type.typeID;
-        const bool fixed = id == ID::BoolID || id == ID::IntegerID || id == ID::LongIntegerID || id == ID::NumericID || id == ID::DateID || id == ID::TimestampID || id == ID::DoubleID;
+        const bool fixed = id == ID::BoolID || id == ID::IntegerID || id == ID::LongIntegerID || id == ID::NumericID || id == ID::DateID || id == ID::TimestampID || id == ID::DoubleID || id == ID::LambdaID;
         if (!fixed || !type.nullable) return false;
     }
     return true;

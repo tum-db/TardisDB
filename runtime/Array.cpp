@@ -73,6 +73,8 @@ ArenaScope::~ArenaScope()
     currentArenas = _previous;
 }
 
+QueryArenas * queryArenas() { return currentArenas; }
+
 Arena * createQueryArena()
 {
     if (currentArenas == nullptr) throw std::logic_error("arrays are computed outside of a query");
@@ -622,6 +624,43 @@ uint64_t hash(Handle a, SqlType arrayType)
 //-----------------------------------------------------------------------------
 // functions
 
+double elementwise(ElementwiseOp op, double x, double y)
+{
+    switch (op) {
+        case ElementwiseOp::Add: return x + y;
+        case ElementwiseOp::Sub: return x - y;
+        case ElementwiseOp::Mul: return x * y;
+        case ElementwiseOp::Div:
+            if (y == 0) throw arrayError("division by zero");
+            return x / y;
+        case ElementwiseOp::Pow: return std::pow(x, y);
+    }
+    return 0;
+}
+
+double mapNumber(MapOp op, double x)
+{
+    switch (op) {
+        case MapOp::Abs: return std::fabs(x);
+        case MapOp::Sig: return 1.0 / (1.0 + std::exp(-x));
+        case MapOp::Relu: return x > 0 ? x : 0;
+        case MapOp::ReluP: return x > 0 ? 1 : 0;
+        case MapOp::Tanh: return std::tanh(x);
+        case MapOp::Exp: return std::exp(x);
+        case MapOp::Ln:
+        case MapOp::Log10:
+            if (x == 0) throw arrayError("cannot take logarithm of zero");
+            if (x < 0) throw arrayError("cannot take logarithm of a negative number");
+            return op == MapOp::Ln ? std::log(x) : std::log10(x);
+        case MapOp::Sqrt:
+            if (x < 0) throw arrayError("cannot take square root of a negative number");
+            return std::sqrt(x);
+        case MapOp::Sin: return std::sin(x);
+        case MapOp::Cos: return std::cos(x);
+    }
+    return 0;
+}
+
 namespace {
 
 /// The arguments of a call from the generated code
@@ -888,43 +927,6 @@ Handle doubles(const std::vector<int32_t> & widths, const std::vector<int32_t> &
 }
 
 void writeDouble(void * result, double value) { std::memcpy(result, &value, 8); }
-
-double elementwise(ElementwiseOp op, double x, double y)
-{
-    switch (op) {
-        case ElementwiseOp::Add: return x + y;
-        case ElementwiseOp::Sub: return x - y;
-        case ElementwiseOp::Mul: return x * y;
-        case ElementwiseOp::Div:
-            if (y == 0) throw arrayError("division by zero");
-            return x / y;
-        case ElementwiseOp::Pow: return std::pow(x, y);
-    }
-    return 0;
-}
-
-double mapNumber(MapOp op, double x)
-{
-    switch (op) {
-        case MapOp::Abs: return std::fabs(x);
-        case MapOp::Sig: return 1.0 / (1.0 + std::exp(-x));
-        case MapOp::Relu: return x > 0 ? x : 0;
-        case MapOp::ReluP: return x > 0 ? 1 : 0;
-        case MapOp::Tanh: return std::tanh(x);
-        case MapOp::Exp: return std::exp(x);
-        case MapOp::Ln:
-        case MapOp::Log10:
-            if (x == 0) throw arrayError("cannot take logarithm of zero");
-            if (x < 0) throw arrayError("cannot take logarithm of a negative number");
-            return op == MapOp::Ln ? std::log(x) : std::log10(x);
-        case MapOp::Sqrt:
-            if (x < 0) throw arrayError("cannot take square root of a negative number");
-            return std::sqrt(x);
-        case MapOp::Sin: return std::sin(x);
-        case MapOp::Cos: return std::cos(x);
-    }
-    return 0;
-}
 
 /// C (m x n) = A (m x k) B (k x n), row-major, in blocks that stay in the caches; the innermost loop runs
 /// over a row of B and of C, which the compiler vectorises

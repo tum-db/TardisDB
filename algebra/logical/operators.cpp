@@ -873,6 +873,22 @@ struct ExpressionIUCollector : public Expressions::ExpressionVisitor {
     {
         for (auto & argument : exp._arguments) argument->accept(*this);
     }
+
+    void visit(Expressions::LambdaCall & exp) override
+    {
+        exp._lambda->accept(*this);
+        for (auto & argument : exp._arguments) if (argument) argument->accept(*this);
+    }
+
+    void visit(Expressions::Let & exp) override
+    {
+        for (auto & value : exp._values) value->accept(*this);
+        // without the attributes it computes itself
+        for (iu_p_t iu : collectRequired(*exp._body)) {
+            const bool own = std::any_of(exp._attributes.begin(), exp._attributes.end(), [&](const auto & a) { return a.get() == iu; });
+            if (!own) _collected.insert(iu);
+        }
+    }
 };
 
 iu_set_t collectRequired(const Expressions::Expression & exp)

@@ -80,6 +80,16 @@ void Coalesce::accept(ExpressionVisitor & visitor)
     visitor.visit(*this);
 }
 
+void LambdaCall::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
+void Let::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
 void Random::accept(ExpressionVisitor & visitor)
 {
     visitor.visit(*this);

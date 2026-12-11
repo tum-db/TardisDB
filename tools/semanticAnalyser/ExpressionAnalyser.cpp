@@ -7,6 +7,7 @@
 #include <climits>
 
 #include "runtime/SqlValues.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlCasts.hpp"
 
 namespace semanticalAnalysis {
@@ -109,7 +110,7 @@ std::string typeText(SqlType t)
 
 } // namespace
 
-ExpressionAnalyser::ExpressionAnalyser(ColumnResolver resolve) : _resolve(std::move(resolve)) { }
+ExpressionAnalyser::ExpressionAnalyser(ColumnResolver resolve, bool lambda) : _resolve(std::move(resolve)), _lambda(lambda) { }
 
 exp_op_t ExpressionAnalyser::constant(const Node & n, SqlType type)
 {
@@ -145,6 +146,7 @@ exp_op_t ExpressionAnalyser::analyse(const Node & n, const SqlType * expected)
     switch (n.kind) {
         case Kind::Column: {
             iu_p_t iu = _resolve(n.table, n.name);
+            if (iu == nullptr && _lambda) throw semantic_sql_error("'" + sqlExpressions::toSql(n) + "' is no parameter of the lambda (a lambda does not refer to the query around it)");
             if (iu == nullptr) throw semantic_sql_error("column '" + n.name + "' does not exist");
             return std::make_unique<Expressions::Identifier>(iu);
         }
@@ -156,6 +158,20 @@ exp_op_t ExpressionAnalyser::analyse(const Node & n, const SqlType * expected)
             return subscript(n);
         case Kind::Function:
             return function(n);
+        case Kind::Lambda: {
+            const bool typed = expected != nullptr && expected->typeID == TypeID::LambdaID;
+            if (!typed && n.value.empty()) throw semantic_sql_error("a lambda takes its types from the column it is written to or from a cast, as in CAST(lambda(x)(x + 1) AS lambda(float8 -> float8))");
+            const SqlType type = n.value.empty() ? Sql::toNotNullableTy(*expected) : Lambdas::parseType(n.value);
+            Node literal = n;
+            literal.value.clear();
+            const std::string text = sqlExpressions::toSql(literal);
+            Lambdas::parse(text, type.length); // checks it
+            return std::make_unique<Expressions::Constant>(text, type);
+        }
+        case Kind::Apply:
+            return apply(n);
+        case Kind::Placeholder:
+            throw semantic_sql_error("\"_\" is only allowed as an argument of a lambda call");
         case Kind::Operator:
             return operation(n);
         case Kind::Any: {
@@ -204,6 +220,13 @@ exp_op_t ExpressionAnalyser::analyse(const Node & n, const SqlType * expected)
             return result;
         }
         case Kind::Cast: {
+            if (n.name.compare(0, 7, "lambda(") == 0) {
+                const SqlType target = Lambdas::parseType(n.name);
+                if (isLiteral(n.children[0])) return constant(n.children[0], target);
+                exp_op_t e = analyse(n.children[0], &target);
+                if (!Sql::equals(e->getType(), target, Sql::SqlTypeEqualsMode::WithoutNullable)) throw semantic_sql_error("cannot cast type " + typeText(e->getType()) + " to " + typeText(target));
+                return e;
+            }
             ColumnSpec spec;
             spec.type = n.name;
             spec.length = 0;
@@ -459,9 +482,13 @@ exp_op_t ExpressionAnalyser::numericArgument(const Node & n, const std::string &
 exp_op_t ExpressionAnalyser::arrayArithmetic(const Node & n)
 {
     const std::string & op = n.name;
-    auto arrayLike = [&](const Node & c) {
+    std::function<bool(const Node &)> arrayLike = [&](const Node & c) {
         if (c.kind == Kind::Array) return true;
         if (isLiteral(c)) return c.quoted && !c.value.empty() && (c.value[0] == '{' || c.value[0] == '[');
+        // arithmetic is of arrays if an operand is (without its analysis, which would repeat per level)
+        if (c.kind == Kind::Operator && (c.name == "+" || c.name == "-" || c.name == "*" || c.name == "/" || c.name == "^" || c.name == "neg" || c.name == "@")) {
+            return std::any_of(c.children.begin(), c.children.end(), arrayLike);
+        }
         return isArray(analyse(c)->getType());
     };
     auto code = [&](int32_t value) {
@@ -578,8 +605,83 @@ exp_op_t ExpressionAnalyser::linearAlgebraFunction(const Node & n)
     return call(Function::Map, isArrayArgument ? doubles : Sql::getDoubleTy(true));
 }
 
+/// \returns The column (or parameter) of lambda type that the call names, or nullptr
+iu_p_t ExpressionAnalyser::lambdaColumn(const Node & n)
+{
+    const std::string & spelled = n.table.empty() ? n.name : n.table;
+    const size_t point = spelled.find('.');
+    iu_p_t iu = point == std::string::npos ? _resolve("", spelled) : _resolve(spelled.substr(0, point), spelled.substr(point + 1));
+    return iu != nullptr && iu->sqlType.typeID == TypeID::LambdaID ? iu : nullptr;
+}
+
+/// A call of a lambda with the arguments from \p first on
+exp_op_t ExpressionAnalyser::lambdaCall(exp_op_t lambda, const std::vector<Node> & nodes, size_t first)
+{
+    const Lambdas::Signature & types = Lambdas::signature(lambda->getType());
+    if (nodes.size() - first != types.parameters.size()) {
+        throw semantic_sql_error("a lambda of type " + types.text + " is called with " + std::to_string(nodes.size() - first) + " arguments");
+    }
+    std::vector<exp_op_t> arguments;
+    std::vector<SqlType> open;
+    bool partial = false, nullable = lambda->getType().nullable;
+    for (size_t i = 0; i < types.parameters.size(); ++i) {
+        const Node & n = nodes[first + i];
+        const SqlType type = types.parameters[i];
+        if (n.kind == Kind::Placeholder) {
+            partial = true;
+            open.push_back(type);
+            arguments.push_back(nullptr);
+            continue;
+        }
+        const bool takesType = isLiteral(n) || isConstantArray(n) || n.kind == Kind::Lambda;
+        exp_op_t argument = coerce(analyse(n, takesType ? &type : nullptr), type, "argument " + std::to_string(i + 1) + " of a lambda of type " + types.text);
+        if (type.typeID == TypeID::LambdaID) nullable = nullable || argument->getType().nullable;
+        arguments.push_back(std::move(argument));
+    }
+    const SqlType result = partial ? Lambdas::lambdaType(open, types.result) : types.result;
+    return std::make_unique<Expressions::LambdaCall>(std::move(lambda), std::move(arguments), partial && !nullable ? result : Sql::toNullableTy(result));
+}
+
+/// (lambda(x, y)(body))(a, b): the body over the values of the arguments
+exp_op_t ExpressionAnalyser::apply(const Node & n)
+{
+    const Node & lambda = n.children.front();
+    if (lambda.value.empty()) throw semantic_sql_error("a lambda that is called needs its types, as in CAST(lambda(x)(x + 1) AS lambda(float8 -> float8))(2)");
+    exp_op_t called = analyse(lambda);
+    const Lambdas::Signature & types = Lambdas::signature(called->getType());
+    const bool open = std::any_of(n.children.begin(), n.children.end(), [](const Node & c) { return c.kind == Kind::Placeholder; });
+    if (open || types.higherOrder || types.result.typeID == TypeID::LambdaID) return lambdaCall(std::move(called), n.children, 1);
+    if (n.children.size() - 1 != types.parameters.size()) return lambdaCall(std::move(called), n.children, 1); // the error
+
+    std::vector<std::unique_ptr<InformationUnit>> attributes;
+    std::vector<exp_op_t> values;
+    std::map<std::string, iu_p_t> names;
+    for (size_t i = 0; i < types.parameters.size(); ++i) {
+        const Node & argument = n.children[i + 1];
+        const SqlType type = types.parameters[i];
+        values.push_back(coerce(analyse(argument, isLiteral(argument) || isConstantArray(argument) ? &type : nullptr), type, "argument " + std::to_string(i + 1) + " of a lambda of type " + types.text));
+        auto iu = std::make_unique<InformationUnit>();
+        iu->iuType = InformationUnit::Type::ValueRef;
+        iu->sqlType = values.back()->getType();
+        iu->columnInformation = nullptr;
+        iu->scanUID = 0;
+        names[lambda.children[i].name] = iu.get();
+        attributes.push_back(std::move(iu));
+    }
+    ExpressionAnalyser analyser([&](const std::string & table, const std::string & name) -> iu_p_t {
+        auto found = table.empty() ? names.find(name) : names.end();
+        return found == names.end() ? nullptr : found->second;
+    }, true);
+    exp_op_t body = analyser.analyseValue(lambda.children.back(), types.result, "the result of the lambda");
+    return std::make_unique<Expressions::Let>(std::move(attributes), std::move(values), std::move(body));
+}
+
 exp_op_t ExpressionAnalyser::function(const Node & n)
 {
+    // a parameter of a lambda hides functions of its name; otherwise only t.f( ... ) is surely a column
+    if (_lambda || n.name.find('.') != std::string::npos) {
+        if (iu_p_t iu = lambdaColumn(n)) return lambdaCall(std::make_unique<Expressions::Identifier>(iu), n.children, 0);
+    }
     if (exp_op_t e = linearAlgebraFunction(n)) return e;
     const std::string & name = n.name;
     if (name == "coalesce") {
@@ -736,6 +838,7 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
         for (size_t i = 0; i < argc; ++i) arguments.push_back(anyText(n.children[i]));
         return call(name == "concat" ? Function::Concat : Function::ConcatWs, Sql::getTextTy(true), std::move(arguments));
     }
+    if (iu_p_t iu = lambdaColumn(n)) return lambdaCall(std::make_unique<Expressions::Identifier>(iu), n.children, 0);
     throw semantic_sql_error("function " + name + " does not exist");
 }
 
@@ -852,7 +955,7 @@ exp_op_t ExpressionAnalyser::analyseValue(const Node & n, SqlType target, const 
     // a constant in the type of the column; a decimal one for a number in its own, which the cast rounds
     SqlType own = isLiteral(n) ? literalType(n) : Sql::getUnknownTy();
     bool decimal = isLiteral(n) && !n.quoted && (own.typeID == TypeID::NumericID || own.typeID == TypeID::DoubleID) && isNumber(target);
-    exp_op_t e = analyse(n, (isLiteral(n) && !decimal) || n.kind == Kind::Array ? &target : nullptr);
+    exp_op_t e = analyse(n, (isLiteral(n) && !decimal) || n.kind == Kind::Array || n.kind == Kind::Lambda ? &target : nullptr);
     SqlType type = e->getType();
     if (type.typeID == TypeID::UnknownID) return coerce(std::move(e), target, "column '" + column + "'");
     if (Sql::Casts::canCast(type, target, Sql::Casts::Context::Assignment)) {

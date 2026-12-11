@@ -12,10 +12,10 @@ struct SqlType {
     // data:
     enum class TypeID : uint8_t {
         UnknownID, BoolID, IntegerID, LongIntegerID, CharID, VarcharID, NumericID, DateID, TimestampID, TextID,
-        DoubleID, ArrayID
+        DoubleID, ArrayID, LambdaID
     } typeID;
     union {
-        // char/varchar specific:
+        // char/varchar specific; of a lambda, its signature (see Lambdas::signature()):
         uint32_t length;
         // numeric specific:
         struct {
@@ -69,6 +69,9 @@ SqlType getDoubleTy(bool nullable = false);
 
 /// \brief An array of the given elements (of any number of dimensions, as in PostgreSQL)
 SqlType getArrayTy(SqlType elementType, bool nullable = false);
+
+/// \returns The type of the lambdas of the signature
+SqlType getLambdaTy(uint32_t signature, bool nullable = false);
 
 /// \returns The type of the elements of an array, which may be NULL
 SqlType getElementTy(SqlType arrayType);

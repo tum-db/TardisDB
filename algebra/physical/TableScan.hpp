@@ -25,6 +25,7 @@ public:
         Table * table;
         branch_id_t branch;
         size_t tuples;
+        size_t morselSize;
         uint64_t label = 0;                                                      // interval visibility
         const std::unordered_map<branch_id_t, branch_id_t> * lineage = nullptr;  // otherwise; set at run time
         std::vector<uint32_t> limits;                                            // COMPILED_LINEAGE
@@ -51,6 +52,11 @@ public:
 
     /// \returns Whether the scan runs morsel-driven in the workers (its operators up to the sink of the pipeline)
     bool runsParallel();
+
+    size_t tableSize() const { return table.size(); }
+
+    /// \returns The tuples per morsel
+    size_t morselSize() const;
 
 private:
     using column_t = std::tuple<ci_p_t, llvm::Type *, llvm::Value *, size_t, Sql::value_op_t>;

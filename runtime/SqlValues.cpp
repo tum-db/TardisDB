@@ -17,6 +17,7 @@
 #include "foundations/exceptions.hpp"
 #include "foundations/LegacyTypes.hpp"
 #include "foundations/StringPool.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlType.hpp"
 #include "utils/general.hpp"
 
@@ -60,6 +61,12 @@ value_op_t Value::castString(const std::string & str, SqlType type)
             if (end != str.size()) throw InvalidOperationException("invalid longinteger '" + str + "'");
             return value;
         }
+        case SqlType::TypeID::LambdaID: {
+            // a Numeric holds its address
+            auto value = std::make_unique<Numeric>(type);
+            value->value = reinterpret_cast<int64_t>(Lambdas::parse(str, type.length));
+            return value;
+        }
         case SqlType::TypeID::NumericID:
             return Numeric::castString(str, type);
         case SqlType::TypeID::DateID:
@@ -93,6 +100,7 @@ value_op_t Value::load(const void * ptr, SqlType type)
         case SqlType::TypeID::VarcharID:
         case SqlType::TypeID::CharID:
             return Varchar::load(ptr,type);
+        case SqlType::TypeID::LambdaID:
         case SqlType::TypeID::LongIntegerID: {
             auto value = std::make_unique<Numeric>(type);
             memcpy(&value->value, ptr, sizeof(int64_t));
@@ -208,14 +216,14 @@ Numeric::Numeric(const void * src, SqlType type) :
     Value(type),
     value(*static_cast<const value_type *>(src))
 {
-    assert(type.typeID == SqlType::TypeID::NumericID && !type.nullable);
+    assert((type.typeID == SqlType::TypeID::NumericID || type.typeID == SqlType::TypeID::LambdaID) && !type.nullable);
 }
 
 Numeric::Numeric(SqlType type, value_type constantValue) :
         Value(type),
         value(constantValue)
 {
-    assert(type.typeID == SqlType::TypeID::NumericID && !type.nullable);
+    assert((type.typeID == SqlType::TypeID::NumericID || type.typeID == SqlType::TypeID::LambdaID) && !type.nullable);
 }
 
 value_op_t Numeric::clone() const
@@ -1334,6 +1342,8 @@ std::string toString(const Value & sqlValue)
             return formatDouble(dynamic_cast<const Double &>(sqlValue).value);
         case SqlType::TypeID::ArrayID:
             return dynamic_cast<const Array &>(sqlValue).toString();
+        case SqlType::TypeID::LambdaID:
+            return Lambdas::text(reinterpret_cast<const Lambdas::Lambda *>(dynamic_cast<const Numeric &>(sqlValue).value));
         default:
             throw NotImplementedException();
     }

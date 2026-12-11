@@ -33,7 +33,7 @@ static void scan_run(void * state, void * function, void * context)
     auto it = executionContext.branch_lineages.find(s->branch);
     s->lineage = (it != executionContext.branch_lineages.end()) ? &it->second : nullptr;
 #endif
-    Parallel::runMorsels(Parallel::threads, s->tuples, 1, reinterpret_cast<Parallel::morsel_function_t>(function));
+    Parallel::runMorsels(Parallel::threads, s->tuples, 1, reinterpret_cast<Parallel::morsel_function_t>(function), s->morselSize);
 }
 
 // copies the candidates, since updates of the scanned tuples may add to the index
@@ -277,11 +277,17 @@ bool TableScan::isParallelPipeline()
     return reachesParallelSink(*this);
 }
 
+size_t TableScan::morselSize() const
+{
+    // a tuple of a cross product is as much work as many
+    return probesCrossProduct(*this) ? std::max<size_t>(1, Parallel::morselSize / 64) : Parallel::morselSize;
+}
+
 bool TableScan::runsParallel()
 {
     auto & logicalScan = static_cast<const Logical::TableScan &>(_logicalOperator);
     // a table of one morsel stays with the serial code, which saves the workers and the code of their groups
-    return table.size() > Parallel::morselSize && logicalScan.getIndex() == nullptr && Parallel::threads > 1 && isParallelPipeline();
+    return table.size() > morselSize() && logicalScan.getIndex() == nullptr && Parallel::threads > 1 && isParallelPipeline();
 }
 
 void TableScan::produceParallel()
@@ -292,6 +298,7 @@ void TableScan::produceParallel()
     _parallel->table = &table;
     _parallel->branch = branchId;
     _parallel->tuples = table.size();
+    _parallel->morselSize = morselSize();
 #if INTERVAL_VISIBILITY
     Database & db = table.getDatabase();
     _parallel->label = db._identL[db.getIdent(branchId)];
@@ -325,6 +332,8 @@ void TableScan::produceParallel()
         }
         cg_size_t nextIndex = tid + 1ul;
         scanLoop.loopDone(_codeGen->CreateICmpULT(nextIndex.getValue(), end), {nextIndex});
+        for (auto & finish : _context.morselEnd) finish();
+        _context.morselEnd.clear();
         genScanLoopEnd();
         _context.parallelPipeline = false;
         morsel = funcGen.getFunction();

@@ -145,8 +145,6 @@ ModuleGen::ModuleGen(const std::string & moduleName) :
     context(g_codeGen.getLLVMContext()),
     codeGen(g_codeGen)
 {
-    assert(!g_codeGen.hasModuleGen());
-
     // initialize:
     module = std::make_unique<llvm::Module>(StringRef(moduleName), context);
 

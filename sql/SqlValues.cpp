@@ -18,6 +18,7 @@
 #include "foundations/StringPool.hpp"
 #include "runtime/Array.hpp"
 #include "runtime/SqlValues.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlType.hpp"
 #include "utils/general.hpp"
 #include "utils/llvm.hpp"
@@ -121,6 +122,8 @@ value_op_t Value::castString(const std::string & str, SqlType type)
             return Double::castString(str);
         case SqlType::TypeID::ArrayID:
             return Array::castString(str, type);
+        case SqlType::TypeID::LambdaID:
+            return Numeric::fromRawValues({ cg_i64_t(reinterpret_cast<int64_t>(Lambdas::parse(str, type.length))).getValue() }, type);
         default:
             unreachable();
     }
@@ -182,6 +185,7 @@ value_op_t Value::fromRawValues(const std::vector<llvm::Value *> & values, SqlTy
             sqlValue = Char::fromRawValues(values, notNullType);
             break;
         case SqlType::TypeID::NumericID:
+        case SqlType::TypeID::LambdaID: // a Numeric holds its address
             sqlValue = Numeric::fromRawValues(values, notNullType);
             break;
         case SqlType::TypeID::DateID:
@@ -230,6 +234,7 @@ value_op_t Value::load(llvm::Value * ptr, SqlType type)
         case SqlType::TypeID::CharID:
             return Char::load(ptr, type);
         case SqlType::TypeID::NumericID:
+        case SqlType::TypeID::LambdaID:
             return Numeric::load(ptr, type);
         case SqlType::TypeID::DateID:
             return Date::load(ptr);
@@ -454,7 +459,7 @@ Numeric::Numeric(SqlType type, llvm::Value * value) :
         Value(type)
 {
     this->_llvmValue = value;
-    assert(type.typeID == SqlType::TypeID::NumericID && !type.nullable);
+    assert((type.typeID == SqlType::TypeID::NumericID || type.typeID == SqlType::TypeID::LambdaID) && !type.nullable);
 }
 
 Numeric::Numeric(SqlType type, value_type constantValue) :
@@ -943,6 +948,8 @@ cg_bool_t Char::compare(const Value & other, ComparisonMode mode) const
         } else {
             dest[0] = (char) len;
             memcpy(&dest[1],bytes,len);
+            // the unused bytes are zero: a set leftmost bit of the first word would tag an address
+            std::memset(&dest[1 + len], 0, 15 - len);
         }
     }
 
@@ -1607,7 +1614,7 @@ cg_bool_t Array::equals(const Value & other) const
     return cg_bool_t(llvm::cast<llvm::Value>(result));
 }
 
-value_op_t genArrayCall(Native::Sql::Arrays::Function function, Native::Sql::Arrays::Arena * arena, SqlType resultType,
+value_op_t genArrayCall(Native::Sql::Arrays::Function function, llvm::Value * arena, SqlType resultType,
                         const std::vector<const Value *> & arguments)
 {
     auto & codeGen = getThreadLocalCodeGen();
@@ -1655,7 +1662,7 @@ value_op_t genArrayCall(Native::Sql::Arrays::Function function, Native::Sql::Arr
             {codeGen->getInt32Ty(), ptrTy, i64Ty, ptrTy, codeGen->getInt32Ty(), ptrTy, ptrTy, ptrTy}, false);
     llvm::CallInst * isNull = codeGen.CreateCall(&Native::Sql::Arrays::tardisArrayCall, funcTy, {
             codeGen->getInt32(static_cast<uint32_t>(function)),
-            cg_voidptr_t::fromRawPointer(arena),
+            arena,
             llvm::ConstantInt::get(i64Ty, Native::Sql::Arrays::typeBits(notNullResult)),
             codeGen->CreatePointerCast(result, ptrTy),
             codeGen->getInt32(n),

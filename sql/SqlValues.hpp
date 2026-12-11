@@ -450,7 +450,7 @@ llvm::Value * genEntryAlloca(llvm::Type * type);
 
 /// Calls the runtime for a function of arrays (Native::Sql::Arrays::tardisArrayCall) with the values
 /// (which may be NULL); computed arrays go to the arena. \returns The result of the type.
-value_op_t genArrayCall(Native::Sql::Arrays::Function function, Native::Sql::Arrays::Arena * arena, SqlType resultType,
+value_op_t genArrayCall(Native::Sql::Arrays::Function function, llvm::Value * arena, SqlType resultType,
                         const std::vector<const Value *> & arguments);
 
 //-----------------------------------------------------------------------------

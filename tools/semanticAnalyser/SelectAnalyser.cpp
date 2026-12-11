@@ -206,7 +206,10 @@ namespace semanticalAnalysis {
                 auto & column = stmt->projections[c];
                 if (!column.expression) { computedIUs.push_back(nullptr); continue; }
                 const sqlExpressions::Node & expression = expressions[next++];
-                Expressions::exp_op_t exp = analyser.analyse(expression);
+                // a lambda of the select list of an INSERT is of its column
+                const bool lambda = expression.kind == sqlExpressions::Node::Kind::Lambda;
+                const Sql::SqlType target = lambda ? projectionType(c) : Sql::getUnknownTy();
+                Expressions::exp_op_t exp = analyser.analyse(expression, lambda ? &target : nullptr);
                 if (exp->getType().typeID == Sql::SqlType::TypeID::UnknownID) {
                     // a NULL of the select list is text, as in PostgreSQL, or of the column an INSERT writes it into
                     const Sql::SqlType type = projectionType(c);
@@ -356,6 +359,16 @@ namespace semanticalAnalysis {
         return false;
     }
 
+    /// \returns The column that a call f( ... ) or t.f( ... ) may name
+    static Column calledColumn(const sqlExpressions::Node & n) {
+        const std::string & spelled = n.table.empty() ? n.name : n.table;
+        const size_t point = spelled.find('.');
+        Column column;
+        column.table = point == std::string::npos ? "" : spelled.substr(0, point);
+        column.name = point == std::string::npos ? spelled : spelled.substr(point + 1);
+        return column;
+    }
+
     void SelectAnalyser::constructAggregation(SelectStatement *stmt) {
         using sqlExpressions::Node;
         using Function = Aggregation::Function;
@@ -438,6 +451,15 @@ namespace semanticalAnalysis {
             }
             if (n.kind == Node::Kind::Column) return column("\x01" "g" + std::to_string(group(n.table, n.name)));
             Node copy = n;
+            if (n.kind == Node::Kind::Function) {
+                // a call of a lambda that is a key
+                const Column called = calledColumn(n);
+                iu_p_t lambda = called.table.empty() && std::none_of(stmt->groupBy.begin(), stmt->groupBy.end(), [&](const Column & key) { return key.name == called.name; }) ?
+                                nullptr : resolve(called.table, called.name);
+                if (lambda != nullptr && lambda->sqlType.typeID == Sql::SqlType::TypeID::LambdaID) {
+                    copy.name = copy.table = "\x01" "g" + std::to_string(group(called.table, called.name));
+                }
+            }
             for (auto & child : copy.children) child = rewrite(child);
             if (n.window) {
                 // the window of a window function over the groups

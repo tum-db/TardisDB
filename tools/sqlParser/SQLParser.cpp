@@ -78,6 +78,23 @@ namespace tardisParser {
         return value == word;
     }
 
+    /// \returns The types of lambda( ... ) as written, from the token after its '(' to the one before its ')', which \p next gives last
+    template<typename Next>
+    static std::string lambdaTypes(Next next) {
+        std::string text;
+        size_t depth = 1;
+        for (bool afterWord = false;;) {
+            const Token token = next();
+            if (token.hasType(Type::delimiter)) throw syntactical_error("Expected ')' after the types of lambda");
+            if (token.equalsControlSymbol(controlSymbols::openBracket)) ++depth;
+            else if (token.equalsControlSymbol(controlSymbols::closeBracket) && --depth == 0) return text;
+            const bool isWord = token.type == Type::identifier || token.type == Type::keyword;
+            if (isWord && afterWord) text += ' ';
+            std::transform(token.value.begin(), token.value.end(), std::back_inserter(text), ::tolower);
+            afterWord = isWord;
+        }
+    }
+
     /// LEFT|RIGHT [OUTER] JOIN after a relation (\p token: LEFT or RIGHT); \returns Whether the token began one
     static bool outerJoin(Tokenizer & tokenizer, const Token & token, ParsingContext & context) {
         if (isWordToken(token, "full")) throw syntactical_error("FULL OUTER JOIN is not supported");
@@ -296,6 +313,14 @@ namespace tardisParser {
 
         /// A type of a cast: a name (double precision, character varying), (length, precision), [] or ARRAY
         Node castTo(Node value, std::string type) {
+            if (type.compare(0, 7, "lambda(") == 0) {
+                if (value.kind == Node::Kind::Lambda) {
+                    value.value = type;
+                    return value;
+                }
+                Node cast = make(Node::Kind::Cast, type, {std::move(value)});
+                return cast;
+            }
             Node cast = make(Node::Kind::Cast, "", {std::move(value)});
             auto open = type.find('(');
             if (open != std::string::npos) {
@@ -314,6 +339,11 @@ namespace tardisParser {
             advance();
             if (type == "double" && word("precision")) advance();
             if (type == "character" && word("varying")) { type = "varchar"; advance(); }
+            if (type == "lambda" && symbol(controlSymbols::openBracket)) {
+                type += "(" + lambdaTypes([this]() { advance(); return _token; }) + ")";
+                advance();
+                return type;
+            }
             if (symbol(controlSymbols::openBracket)) {
                 advance();
                 type += "(" + _token.value;
@@ -482,6 +512,37 @@ namespace tardisParser {
             return call;
         }
 
+        /// lambda ( x , y ) expression, at its '('
+        Node lambda() {
+            Node n = make(Node::Kind::Lambda, "", {});
+            for (;;) {
+                advance();
+                if (_token.type != Type::identifier || _token.value.find('.') != std::string::npos) {
+                    throw syntactical_error("Expected a parameter of the lambda, found '" + _token.value + "'");
+                }
+                n.children.push_back(make(Node::Kind::Column, _token.value, {}));
+                advance();
+                if (!symbol(controlSymbols::separator)) break;
+            }
+            if (bare(":")) throw syntactical_error("a lambda over the rows of tables, lambda(a:[...]), is an argument of map");
+            expect(controlSymbols::closeBracket);
+            n.children.push_back(disjunction());
+            return n;
+        }
+
+        /// A lambda, or its call with the arguments that follow
+        Node applied(Node n) {
+            if (n.kind != Node::Kind::Lambda || !symbol(controlSymbols::openBracket)) return n;
+            advance();
+            Node call = make(Node::Kind::Apply, "", {std::move(n)});
+            for (;;) {
+                call.children.push_back(disjunction());
+                if (symbol(controlSymbols::separator)) { advance(); continue; }
+                expect(controlSymbols::closeBracket);
+                return call;
+            }
+        }
+
         Node primary() {
             if (symbol(controlSymbols::openBracket)) {
                 advance();
@@ -492,8 +553,17 @@ namespace tardisParser {
                     items.push_back(disjunction());
                 }
                 expect(controlSymbols::closeBracket);
-                if (items.size() == 1) return std::move(items.front());
+                if (items.size() == 1) return applied(std::move(items.front()));
                 return make(Node::Kind::Row, "row", std::move(items));
+            }
+            if (bare("_")) {
+                advance();
+                return make(Node::Kind::Placeholder, "_", {});
+            }
+            if (bare("\xce\xbb")) { // the letter lambda
+                advance();
+                if (!symbol(controlSymbols::openBracket)) throw syntactical_error("Expected '(' after lambda, found '" + _token.value + "'");
+                return lambda();
             }
             if (_token.type == Type::literal && !(bare(":") || bare("+") || bare("-") || bare("/"))) { // a bare ':' bounds a slice
                 Node literal = make(Node::Kind::Literal, "", {});
@@ -519,13 +589,15 @@ namespace tardisParser {
                     advance();
                     Node cast = castTo(std::move(value), typeName());
                     expect(controlSymbols::closeBracket);
-                    return cast;
+                    return applied(std::move(cast));
                 }
+                if (isWordToken(name, "lambda") && symbol(controlSymbols::openBracket)) return lambda();
                 if (symbol(controlSymbols::openBracket)) {
                     // a call
                     advance();
                     Node call = make(Node::Kind::Function, "", {});
                     std::transform(name.value.begin(), name.value.end(), std::back_inserter(call.name), ::tolower);
+                    if (call.name != name.value || name.value.find('.') != std::string::npos) call.table = name.value;
                     if (symbol(controlSymbols::star)) {
                         call.value = "*";
                         advance();
@@ -607,11 +679,24 @@ namespace tardisParser {
         return out + "}";
     }
 
+    /// \returns Whether the token begins a lambda
+    static bool isLambda(const Token & token) {
+        return isWordToken(token, "lambda") || (token.type == Type::literal && !token.quoted && token.value == "\xce\xbb");
+    }
+
+    /// \returns The text of a lambda, as INSERT takes constants
+    static std::string lambdaText(Node n) {
+        if (n.kind != Node::Kind::Lambda) throw syntactical_error("Expected a lambda, found '" + sqlExpressions::toSql(n) + "'");
+        n.value.clear();
+        return sqlExpressions::toSql(n);
+    }
+
     /// The name of a computed column, as PostgreSQL names it: the function, the column of a subscript,
     /// "array", otherwise ?column?
     static std::string outputName(const Node & e) {
         switch (e.kind) {
-            case Node::Kind::Function: return e.name;
+            case Node::Kind::Function: return e.name.substr(e.name.find('.') + 1); // of t.f(x): f
+            case Node::Kind::Lambda: case Node::Kind::Apply: return "lambda";
             case Node::Kind::Subscript: return e.children.front().kind == Node::Kind::Column ? e.children.front().name : outputName(e.children.front());
             case Node::Kind::Array: return "array";
             case Node::Kind::Column: return e.name;
@@ -1027,6 +1112,11 @@ namespace tardisParser {
                 }
                 break;
             case State::AlterTableColumnType:
+                if (token.equalsControlSymbol(controlSymbols::openBracket) && context.alterTableStmt->column.type == "lambda") {
+                    context.alterTableStmt->column.type += "(" + lambdaTypes([&]() { return tokenizer.next(); }) + ")";
+                    context.state = State::AlterTableTypeDetailEnd;
+                    break;
+                }
                 if (token.equalsControlSymbol(controlSymbols::openBracket) &&
                     context.alterTableStmt->column.type.find("[]") == std::string::npos) {
                     context.state = State::AlterTableTypeDetailBegin;
@@ -1094,7 +1184,13 @@ namespace tardisParser {
                 }
                 break;
             case State::AlterTableDefault:
-                if (token.hasType(Type::literal) || token.hasType(Type::identifier)) {
+                if (isLambda(token)) {
+                    ExpressionParser parser(tokenizer, token);
+                    context.alterTableStmt->defaultValue = lambdaText(parser.parse());
+                    context.alterTableStmt->hasDefault = true;
+                    if (!parser.token().hasType(Type::delimiter)) throw syntactical_error("Expected the end, found '" + parser.token().value + "'");
+                    context.state = State::Done;
+                } else if (token.hasType(Type::literal) || token.hasType(Type::identifier)) {
                     context.alterTableStmt->defaultValue = token.value;
                     context.alterTableStmt->hasDefault = true;
                     context.state = State::AlterTableDefaultValue;
@@ -1416,6 +1512,14 @@ namespace tardisParser {
                 }
                 break;
             case State::CreateTableColumnType:
+                if (token.equalsControlSymbol(controlSymbols::openBracket) && context.createTableStmt->columns.back().type == "lambda") {
+                    auto & column = context.createTableStmt->columns.back();
+                    column.type += "(" + lambdaTypes([&]() { return tokenizer.next(); }) + ")";
+                    column.length = 0;
+                    column.precision = 0;
+                    context.state = CreateTableTypeDetailEnd;
+                    break;
+                }
                 if (token.equalsControlSymbol(controlSymbols::openBracket) &&
                     context.createTableStmt->columns.back().type.find("[]") == std::string::npos) {
                     context.state = CreateTableTypeDetailBegin;
@@ -1829,13 +1933,13 @@ namespace tardisParser {
                 break;
             case State::InsertValuesBegin:
             case State::InsertValueSeperator:
-                if (isWord(token, "array")) {
-                    // ARRAY[ ... ] of constants, as the text of the array
+                if (isWord(token, "array") || isLambda(token)) {
+                    // ARRAY[ ... ] of constants, as the text of the array, or a lambda as its text
                     ExpressionParser parser(tokenizer, token);
-                    Node array = parser.parse();
-                    if (array.kind != Node::Kind::Array) throw syntactical_error("Expected constant, found '" + token.value + "'");
+                    Node value = parser.parse();
+                    if (value.kind != Node::Kind::Array && value.kind != Node::Kind::Lambda) throw syntactical_error("Expected constant, found '" + token.value + "'");
                     auto & stmt = *context.insertStmt;
-                    (stmt.rows.empty() ? stmt.values : stmt.rows.back()).push_back(arrayLiteral(array));
+                    (stmt.rows.empty() ? stmt.values : stmt.rows.back()).push_back(value.kind == Node::Kind::Array ? arrayLiteral(value) : lambdaText(value));
                     const Token & end = parser.token();
                     if (end.equalsControlSymbol(controlSymbols::closeBracket)) {
                         context.state = InsertValuesEnd;

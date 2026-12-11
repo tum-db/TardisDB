@@ -26,9 +26,12 @@ struct Node {
         In,         // children: the value, then the items
         Cast,       // name: the type ("numeric", "integer[]"), value: its length and precision ("10,2"); children: the value
         Window,     // name (lower case) of a window function with the children as arguments (count(*): value "*"), over window
+        Lambda,     // lambda(x, y)(body): children: the parameters (Columns), then the body; value: its type of a cast ("lambda(float8 -> float8)"), or empty
+        Apply,      // a Lambda called: children: the Lambda, then the arguments
+        Placeholder, // _: an argument a call of a lambda leaves open
     } kind = Kind::Literal;
     std::string name;     // of a column, function or operator
-    std::string table;    // the binding of a column
+    std::string table;    // the binding of a column; of a Function, its name as spelled if it may call a column or a parameter (t.f, or with capitals)
     std::string value;    // the text of a literal
     bool quoted = false;  // a string literal ('5' is a string, 5 a number)
     std::vector<Node> children;
@@ -47,6 +50,9 @@ struct Window {
 };
 
 using node_p_t = std::shared_ptr<Node>;
+
+/// \returns The expression in SQL, with the parentheses its operators need, as SQLParser::parseExpression() reads it
+std::string toSql(const Node & n);
 
 /// The relation of a SELECT without FROM: a temporary table of one row (TemporaryTables), under a name
 /// that no statement can spell

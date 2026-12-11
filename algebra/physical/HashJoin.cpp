@@ -5,6 +5,7 @@
 #include "HashJoin.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
 
 #include "codegen/LLVMCompat.hpp"
@@ -298,6 +299,8 @@ void HashJoin::produce()
         return;
     }
 
+    _blocks = isCrossProduct() && !_outer && fromParallelScan(_rightChild.get());
+
     // the table over the lists, which the probes (maybe of workers) read
     _codeGen.CreateCall(&hash_join_build, stateTy, {statePtr});
     _rightChild->produce();
@@ -388,6 +391,9 @@ void HashJoin::consumeLeft(const iu_value_mapping_t & values)
     // remember the type for further use
     listNodeTy = getListNodeTy( tuple.getType() );
 
+    // a cross product calls the lambdas of every tuple
+    if (isCrossProduct()) Expressions::LambdaCall::announce(values, sourceTuples(_rightChild.get()));
+
     // add the left tuple to the list (of the worker)
     cg_hash_t h = genJoinHash<Left>(joinPairs, values);
     if (_context.parallelPipeline && !_parallelBuild) throw std::logic_error("a worker builds a hash table of one list");
@@ -413,8 +419,101 @@ void HashJoin::emitUnmatched()
     emit(values);
 }
 
+static constexpr size_t blockTuples = 128;
+static constexpr size_t blockHeader = 64; // bytes before the tuples
+
+llvm::Value * HashJoin::genBlock()
+{
+    llvm::Value * worker = _codeGen.getCurrentFunctionGen().getArg(2);
+    llvm::Value * offset = _codeGen->CreateMul(worker, _codeGen->getInt64(_blockStride));
+    return _codeGen->CreateAdd(_codeGen->getInt64(reinterpret_cast<uint64_t>(_state->blocks.get())), offset);
+}
+
+llvm::Function * HashJoin::genJoinBlock(const std::vector<iu_p_t> & attributes, const std::vector<Sql::SqlType> & types, size_t tupleSize)
+{
+    static std::atomic<uint64_t> counter{0};
+    llvm::Type * i64Ty = _codeGen->getInt64Ty();
+    auto pointerTo = [&](llvm::Value * address, llvm::Type * type) { return _codeGen->CreateIntToPtr(address, llvm::PointerType::getUnqual(type)); };
+    FunctionGen function(_codeGen.getCurrentModuleGen(), "hash_join_block_" + std::to_string(++counter),
+                         llvm::TypeBuilder<void (size_t, size_t, size_t, size_t), false>::get(_codeGen.getLLVMContext()));
+    llvm::Value * block = genBlock();
+    llvm::Value * count = _codeGen->CreateLoad(i64Ty, pointerTo(block, i64Ty));
+    IfGen any(_codeGen->CreateICmpNE(count, _codeGen->getInt64(0)));
+    {
+        llvm::Type * voidPtrTy = cg_voidptr_t::getType();
+        cg_voidptr_t joinTable(_codeGen->CreateLoad(voidPtrTy, pointerTo(_codeGen->getInt64(reinterpret_cast<uint64_t>(&_state->table)), voidPtrTy)));
+        cg_hash_t h = genJoinHash<Right>(joinPairs, iu_value_mapping_t());
+        genStaticHashtableIter(joinTable, h, [&](cg_voidptr_t node) {
+            llvm::Value * nodePtr = _codeGen->CreatePointerCast(node, llvm::PointerType::getUnqual(listNodeTy));
+            auto built = SqlTuple::load(_codeGen->CreateStructGEP(listNodeTy, nodePtr, 2), storedTypes);
+            LoopGen tuples(_codeGen.getCurrentFunctionGen(), _codeGen->getInt1(true), {{"i", _codeGen->getInt64(0)}});
+            llvm::Value * i = tuples.getLoopVar(0);
+            {
+                LoopBodyGen body(tuples);
+                llvm::Value * address = _codeGen->CreateAdd(_codeGen->CreateAdd(block, _codeGen->getInt64(blockHeader)), _codeGen->CreateMul(i, _codeGen->getInt64(tupleSize)));
+                auto probe = SqlTuple::load(pointerTo(address, SqlTuple::getType(types)), types);
+                iu_value_mapping_t values;
+                for (auto & [iu, index] : tupleMapping) values[iu] = built->values[index].get();
+                for (size_t a = 0; a < attributes.size(); ++a) values[attributes[a]] = probe->values[a].get();
+                emit(values);
+            }
+            llvm::Value * next = _codeGen->CreateAdd(i, _codeGen->getInt64(1));
+            tuples.loopDone(_codeGen->CreateICmpULT(next, count), {next});
+        });
+        _codeGen->CreateStore(_codeGen->getInt64(0), pointerTo(block, i64Ty));
+    }
+    any.EndIf();
+    return function.getFunction();
+}
+
+void HashJoin::consumeBlocks(const iu_value_mapping_t & values)
+{
+    std::vector<iu_p_t> attributes;
+    std::vector<value_op_t> copies;
+    std::vector<Sql::SqlType> types;
+    auto & join = dynamic_cast<const Logical::BinaryOperator &>(_logicalOperator);
+    for (iu_p_t iu : _swapped ? join.getLeftRequired() : join.getRightRequired()) {
+        attributes.push_back(iu);
+        copies.push_back(values.at(iu)->clone());
+        types.push_back(copies.back()->type);
+    }
+    SqlTuple tuple(std::move(copies));
+    const size_t tupleSize = types.empty() ? 0 : _codeGen.getCurrentModuleGen().getDataLayout().getTypeAllocSize(tuple.getType());
+    llvm::Type * i64Ty = _codeGen->getInt64Ty();
+    auto pointerTo = [&](llvm::Value * address, llvm::Type * type) { return _codeGen->CreateIntToPtr(address, llvm::PointerType::getUnqual(type)); };
+    auto callJoinBlock = [this, i64Ty]() {
+        llvm::Value * zero = llvm::ConstantInt::get(i64Ty, 0);
+        _codeGen->CreateCall(_joinBlock, {zero, zero, _codeGen.getCurrentFunctionGen().getArg(2), zero});
+    };
+    if (_joinBlock == nullptr) {
+        _blockStride = (blockHeader + blockTuples * tupleSize + 127) / 64 * 64;
+        _state->blocks.reset(new uint64_t[std::max<size_t>(1, Parallel::threads) * _blockStride / 8 + 8]());
+        // the blocks left at the end of a morsel: of this join before those of the joins above it, which its tuples fill
+        _context.morselEnd.push_back(callJoinBlock);
+        _joinBlock = genJoinBlock(attributes, types, tupleSize);
+    }
+
+    llvm::Value * block = genBlock();
+    llvm::Value * count = _codeGen->CreateLoad(i64Ty, pointerTo(block, i64Ty));
+    if (!types.empty()) {
+        llvm::Value * address = _codeGen->CreateAdd(_codeGen->CreateAdd(block, _codeGen->getInt64(blockHeader)), _codeGen->CreateMul(count, _codeGen->getInt64(tupleSize)));
+        tuple.store(pointerTo(address, tuple.getType()));
+    }
+    llvm::Value * next = _codeGen->CreateAdd(count, _codeGen->getInt64(1));
+    _codeGen->CreateStore(next, pointerTo(block, i64Ty));
+    IfGen full(_codeGen->CreateICmpEQ(next, _codeGen->getInt64(blockTuples)));
+    {
+        callJoinBlock();
+    }
+    full.EndIf();
+}
+
 void HashJoin::consumeRight(const iu_value_mapping_t & values)
 {
+    if (_blocks) {
+        consumeBlocks(values);
+        return;
+    }
     rightIncoming = &values;
     if (_emptyBuild) {
         emitUnmatched();

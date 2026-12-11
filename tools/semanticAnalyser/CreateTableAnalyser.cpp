@@ -3,6 +3,7 @@
 //
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 
 #include <map>
 
@@ -64,6 +65,10 @@ namespace semanticalAnalysis {
         static const std::vector<std::string> typeNames = {"bool","date","integer","int","longinteger","numeric","char","varchar","timestamp","text",
                 // names of PostgreSQL
                 "boolean","smallint","int2","int4","bigint","int8","decimal","float","float4","float8","real","double","bpchar","character"};
+        if (spelled.compare(0, 6, "lambda") == 0) {
+            Lambdas::parseType(spelled); // throws if it is none
+            return true;
+        }
         bool array;
         std::string type = elementTypeName(spelled, array);
         return std::find(typeNames.begin(), typeNames.end(), type) != typeNames.end();
@@ -72,6 +77,11 @@ namespace semanticalAnalysis {
     Sql::SqlType toColumnType(const ColumnSpec &spec) {
         // the names of PostgreSQL map to the types of TardisDB; float, real and double (precision) are
         // double precision; a type with [] (or ARRAY) is an array of the type
+        if (spec.type.compare(0, 6, "lambda") == 0) {
+            Sql::SqlType type = Lambdas::parseType(spec.type);
+            type.nullable = spec.nullable;
+            return type;
+        }
         ColumnSpec columnSpec = spec;
         bool array;
         columnSpec.type = elementTypeName(spec.type, array);

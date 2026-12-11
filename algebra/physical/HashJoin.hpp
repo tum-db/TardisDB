@@ -38,6 +38,8 @@ public:
     /// \returns The input whose tuples probe the table of the other one
     Operator * probeSide() const { return _rightChild.get(); }
 
+    bool isCrossProduct() const { return joinPairs.empty(); }
+
     /// The tuples of the build side, in a list per worker of a parallel build, and the table over them; owned by the execution context
     struct State : public ExecutionResource {
         struct alignas(64) List {
@@ -48,12 +50,22 @@ public:
         };
         std::vector<List> lists;
         StaticHashtable * table = nullptr;
+        std::unique_ptr<uint64_t[]> blocks; // of the workers
         ~State() override;
         void release();
     };
 
 private:
     void probeCandidate(cg_voidptr_t nodePtr);
+
+    /// A cross product takes probe tuples in blocks, so that each build tuple meets a block at once (a lambda of the build side is called for many tuples in a row)
+    void consumeBlocks(const iu_value_mapping_t & values);
+
+    /// \returns A function of the signature of a morsel that joins the block of its worker and empties it
+    llvm::Function * genJoinBlock(const std::vector<iu_p_t> & attributes, const std::vector<Sql::SqlType> & types, size_t tupleSize);
+
+    /// \returns The address of the block of the worker of the current function: the count of tuples, then the tuples
+    llvm::Value * genBlock();
 
     /// Passes the probe tuple on with NULL for the attributes of the build side
     void emitUnmatched();
@@ -68,6 +80,9 @@ private:
     llvm::Value * _matched = nullptr; // of the current probe tuple
 
     State * _state = nullptr;
+    bool _blocks = false;          // consumeBlocks()
+    size_t _blockStride = 0;       // the bytes between the blocks of two workers
+    llvm::Function * _joinBlock = nullptr;
     bool _parallelBuild = false;   // the build side comes from the workers of a parallel scan
     llvm::Type * listNodeTy = nullptr;
 

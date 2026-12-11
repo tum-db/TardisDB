@@ -10,6 +10,7 @@
 #include "foundations/exceptions.hpp"
 #include "foundations/LegacyTypes.hpp"
 #include "runtime/SqlValues.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlOperators.hpp"
 #include "sql/SqlUtils.hpp"
 
@@ -404,7 +405,7 @@ const std::vector<Cast> textCasts = {
         {TypeID::CharID, Context::Assignment, &castString},
         FROM_STRINGS,
 };
-const std::vector<Cast> otherCasts = { TO_STRINGS }; // of booleans, dates, timestamps and arrays
+const std::vector<Cast> otherCasts = { TO_STRINGS }; // of booleans, dates, timestamps, arrays and lambdas
 const std::vector<Cast> noCasts;
 
 } // namespace
@@ -419,7 +420,7 @@ const std::vector<Cast> & castTable(TypeID source)
         case TypeID::CharID: return charCasts;
         case TypeID::VarcharID: return varcharCasts;
         case TypeID::TextID: return textCasts;
-        case TypeID::BoolID: case TypeID::DateID: case TypeID::TimestampID: case TypeID::ArrayID: return otherCasts;
+        case TypeID::BoolID: case TypeID::DateID: case TypeID::TimestampID: case TypeID::ArrayID: case TypeID::LambdaID: return otherCasts;
         default: return noCasts;
     }
 }
@@ -532,6 +533,7 @@ std::string typeName(SqlType t)
         case TypeID::TimestampID: return "timestamp";
         case TypeID::DoubleID: return "double precision";
         case TypeID::ArrayID: return typeName(getElementTy(t)) + "[]";
+        case TypeID::LambdaID: return Lambdas::signature(t).text;
         case TypeID::UnknownID: return "unknown";
     }
     return "unknown";

@@ -18,8 +18,8 @@ using morsel_function_t = void (*)(size_t begin, size_t end, size_t worker, size
 
 /// Calls function(begin, end, worker, position) for morsels covering [0, tuples) and every position
 /// in [0, positions); all morsels of a position are handed out before those of the next one.
-/// Rethrows the first exception of a worker.
-void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function_t function);
+/// Rethrows the first exception of a worker. \p size: tuples per morsel other than morselSize
+void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function_t function, size_t size = morselSize);
 
 /// Calls task(t, worker) for every t in [0, tasks), handed out one at a time to up to \p workers threads; rethrows the first exception
 void runTasks(size_t workers, size_t tasks, const std::function<void(size_t task, size_t worker)> & task);

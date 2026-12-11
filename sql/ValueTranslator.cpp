@@ -82,6 +82,7 @@ std::unique_ptr<Native::Sql::Value> ValueTranslator::sqlValueToNativeSqlValue(Sq
             getThreadLocalCodeGen().getCurrentModuleGen().addFunctionMapping(func,(void *)&storeStringInTextFormat);
             result = codeGen->CreateCall(func, {cg_ptr8_t::fromRawPointer((Native::Sql::Varchar*) returnValue.get()), cg_voidptr_t(((Sql::Char*) original)->getLLVMValue()), cg_size_t(codeGen->CreateZExtOrTrunc(((Sql::Char*) original)->getLength(), cg_size_t::getType()))});
             break;
+        case Sql::SqlType::TypeID::LambdaID:
         case Sql::SqlType::TypeID::LongIntegerID:
             // there is no native LongInteger; a Numeric holds the 64 bits, the type says what they are
             returnValue = std::make_unique<Native::Sql::Numeric>(original->type);

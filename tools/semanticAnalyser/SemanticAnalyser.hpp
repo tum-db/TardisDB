@@ -183,7 +183,8 @@ namespace semanticalAnalysis {
     /// constants from their context, casts between numbers, the functions and operators of arrays
     class ExpressionAnalyser {
     public:
-        explicit ExpressionAnalyser(ColumnResolver resolve);
+        /// \p lambda: of the body of a lambda, whose columns are its parameters
+        explicit ExpressionAnalyser(ColumnResolver resolve, bool lambda = false);
 
         Expressions::exp_op_t analyse(const sqlExpressions::Node & n, const Sql::SqlType * expected = nullptr);
 
@@ -195,6 +196,7 @@ namespace semanticalAnalysis {
 
     private:
         ColumnResolver _resolve;
+        bool _lambda;
 
         Expressions::exp_op_t constant(const sqlExpressions::Node & n, Sql::SqlType type);
         Expressions::exp_op_t coerce(Expressions::exp_op_t e, Sql::SqlType target, const std::string & what);
@@ -213,6 +215,10 @@ namespace semanticalAnalysis {
         Expressions::exp_op_t numericArgument(const sqlExpressions::Node & n, const std::string & what);
         Expressions::exp_op_t arrayArithmetic(const sqlExpressions::Node & n);
         Expressions::exp_op_t linearAlgebraFunction(const sqlExpressions::Node & n);
+        // lambdas
+        iu_p_t lambdaColumn(const sqlExpressions::Node & n);
+        Expressions::exp_op_t lambdaCall(Expressions::exp_op_t lambda, const std::vector<sqlExpressions::Node> & arguments, size_t first);
+        Expressions::exp_op_t apply(const sqlExpressions::Node & n);
     };
 
     /// \returns Whether CREATE TABLE and ALTER TABLE know the type

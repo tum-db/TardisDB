@@ -504,6 +504,12 @@ namespace QueryCompiler {
             for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*c->_arguments[i]);
             return out + ")";
         }
+        if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) {
+            std::string out = expression(*c->_lambda) + "(";
+            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + (c->_arguments[i] ? expression(*c->_arguments[i]) : std::string("_"));
+            return out + ")";
+        }
+        if (auto * l = dynamic_cast<const LE::Let *>(&e)) return expression(*l->_body);
         if (auto * f = dynamic_cast<const LE::ArrayFunction *>(&e)) {
             std::string out = arrayFunctionName(f->_function) + "(";
             for (size_t i = 0; i < f->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*f->_arguments[i]);
@@ -527,6 +533,7 @@ namespace QueryCompiler {
             case ID::CharID: return "char(" + std::to_string(type.length) + ")";
             case ID::DoubleID: return "double precision";
             case ID::ArrayID: return sqlType(Sql::getElementTy(type)) + "[]";
+            case ID::LambdaID: return Sql::Casts::typeName(type);
             default: return "text";
         }
     }
@@ -569,6 +576,11 @@ namespace QueryCompiler {
             return out + ")";
         };
         if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) return call("coalesce", c->_arguments, c->_arguments.size());
+        if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) {
+            std::string out = sqlExpression(*c->_lambda) + "(";
+            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + (c->_arguments[i] ? sqlExpression(*c->_arguments[i]) : std::string("_"));
+            return out + ")";
+        }
         auto * f = dynamic_cast<const LE::ArrayFunction *>(&e);
         if (f == nullptr) throw std::runtime_error("EXPLAIN VERBOSE cannot print an expression");
         const auto & a = f->_arguments;
@@ -1257,6 +1269,7 @@ namespace QueryCompiler {
                                       TemporaryTables & temporaries, const std::string & recursive, bool & readsRecursive);
     }
     namespace derived { static bool present(const std::string & sql); }
+    namespace lambdamap { static bool present(const std::string & sql); }
 
     static void compileAndExecuteStatement(const std::string &query, Database &db, void *callbackFunction) {
         {
@@ -1268,6 +1281,7 @@ namespace QueryCompiler {
                 (lower.compare(first, 6, "select") == 0 && tablefunctions::mentioned(lower)) ||
                 (lower.compare(first, 6, "select") == 0 && (lower.find("limit") != std::string::npos || lower.find("offset") != std::string::npos)) ||
                 (lower.compare(first, 6, "insert") == 0 && (lower.find("select") != std::string::npos || lower.find("with") != std::string::npos)) ||
+                (lower.compare(first, 6, "select") == 0 && lambdamap::present(query)) ||
                 (lower.compare(first, 6, "select") == 0 && derived::present(query)) ||
                 (lower.compare(first, 6, "select") == 0 && nested::present(query)) ||
                 lower.compare(first, 1, "(") == 0 || (lower.compare(first, 6, "select") == 0 &&
@@ -1767,7 +1781,7 @@ namespace QueryCompiler {
             using ID = Sql::SqlType::TypeID;
             const ID id = plain.type.typeID;
             if (id == types[i].typeID && (id == ID::IntegerID || id == ID::LongIntegerID || id == ID::DoubleID || id == ID::DateID ||
-                id == ID::TimestampID || id == ID::BoolID || (id == ID::NumericID && plain.type.numericLayout.precision == types[i].numericLayout.precision))) {
+                id == ID::TimestampID || id == ID::BoolID || (id == ID::LambdaID && plain.type.length == types[i].length) || (id == ID::NumericID && plain.type.numericLayout.precision == types[i].numericLayout.precision))) {
                 values.push_back(Native::Sql::toColumnValue(plain.clone(), types[i]));
                 if (!keyed) continue;
                 const std::string converted = Native::Sql::toString(plain);
@@ -3019,6 +3033,7 @@ namespace QueryCompiler {
             case ID::DateID: return "date";
             case ID::TimestampID: return "timestamp";
             case ID::ArrayID: return typeName(Sql::getElementTy(type)) + "[]";
+            case ID::LambdaID: return Sql::Casts::typeName(type);
             default: return "text";
         }
     }
@@ -3112,6 +3127,79 @@ namespace QueryCompiler {
     }
 
     } // end namespace nested
+
+    /// map(lambda(a:[x:float8], b:[f:(float8 -> float8)])(b.f(a.x)), (query), (query)) in FROM: each row of the first query with each row of functions of the second, and the value of the lambda as result
+    namespace lambdamap {
+
+    using with::Lexeme;
+
+    /// \returns Whether the lexeme at \p i begins map(lambda
+    static bool begins(const std::vector<Lexeme> & lexemes, size_t i) {
+        return with::isWord(lexemes, i, "map") && i + 2 < lexemes.size() && lexemes[i + 1].kind == Lexeme::Open && with::isWord(lexemes, i + 2, "lambda");
+    }
+
+    static bool present(const std::string & sql) {
+        std::string lower;
+        std::transform(sql.begin(), sql.end(), std::back_inserter(lower), ::tolower);
+        if (lower.find("map") == std::string::npos || lower.find("lambda") == std::string::npos) return false;
+        const auto lexemes = with::lex(sql);
+        for (size_t i = 0; i < lexemes.size(); ++i) if (begins(lexemes, i)) return true;
+        return false;
+    }
+
+    /// \returns The statement with each map( ... ) replaced by its subquery, which joins both queries; the functions come first, as the build side of the cross product
+    static std::string rewrite(const std::string & sql) {
+        const std::vector<Lexeme> lexemes = with::lex(sql);
+        const size_t n = lexemes.size();
+        size_t i = 0;
+        while (i < n && !begins(lexemes, i)) ++i;
+        if (i == n) return sql;
+        const auto usage = []() { return with::syntaxError("Expected map(lambda(a:[...], b:[...])(expression), (query), (query))"); };
+        auto text = [&](size_t from, size_t to) { return sql.substr(lexemes[from].begin, lexemes[to].end - lexemes[from].begin); };
+        auto is = [&](size_t k, char c) { return lexemes[k].kind == Lexeme::Other && sql[lexemes[k].begin] == c; };
+        const size_t close = with::matching(lexemes, i + 1, n);
+        if (i + 3 >= close || lexemes[i + 3].kind != Lexeme::Open) throw usage();
+        const size_t parametersEnd = with::matching(lexemes, i + 3, n);
+        // the names of the rows, a and b, with or without their columns
+        std::vector<std::string> names;
+        for (size_t k = i + 4; k < parametersEnd; ++k) {
+            if (lexemes[k].kind != Lexeme::Word && lexemes[k].kind != Lexeme::Quoted) throw usage();
+            names.push_back(text(k, k));
+            if (k + 1 < parametersEnd && is(k + 1, ':')) {
+                k += 2;
+                if (!is(k, '[')) throw usage();
+                size_t depth = 1;
+                while (depth > 0) {
+                    if (++k >= parametersEnd) throw usage();
+                    if (is(k, '[')) ++depth;
+                    else if (is(k, ']')) --depth;
+                }
+            }
+            if (k + 1 < parametersEnd && lexemes[++k].kind != Lexeme::Comma) throw usage();
+        }
+        // the expression and the queries, separated by commas outside parentheses
+        std::vector<std::pair<size_t, size_t>> parts; // [from, to)
+        size_t from = parametersEnd + 1;
+        for (size_t k = from, depth = 0; k <= close; ++k) {
+            if (k < close && lexemes[k].kind == Lexeme::Open) ++depth;
+            else if (k < close && lexemes[k].kind == Lexeme::Close) --depth;
+            else if (k == close || (depth == 0 && lexemes[k].kind == Lexeme::Comma)) {
+                if (k == from) throw usage();
+                parts.emplace_back(from, k);
+                from = k + 1;
+            }
+        }
+        if (names.size() != 2 || parts.size() != 3) throw usage();
+        auto query = [&](const std::pair<size_t, size_t> & part) {
+            if (part.second == part.first + 1 && lexemes[part.first].kind != Lexeme::Open) return "(SELECT * FROM " + text(part.first, part.first) + ")"; // a table
+            if (lexemes[part.first].kind != Lexeme::Open || with::matching(lexemes, part.first, n) != part.second - 1) throw usage();
+            return text(part.first, part.second - 1);
+        };
+        return rewrite(sql.substr(0, lexemes[i].begin) + "(SELECT " + names[0] + ".*, " + names[1] + ".*, " + text(parts[0].first, parts[0].second - 1) + " AS result FROM " +
+                       query(parts[2]) + " " + names[1] + ", " + query(parts[1]) + " " + names[0] + ")" + sql.substr(lexemes[close].end));
+    }
+
+    } // end namespace lambdamap
 
     /// Calls of table functions (TableFunctions.hpp) in FROM and in the select list of a query without FROM
     namespace tablefunctions {
@@ -3460,6 +3548,10 @@ namespace QueryCompiler {
             if (lexemes.size() > 2 && lexemes[0].kind == with::Lexeme::Open && with::matching(lexemes, 0, lexemes.size()) == lexemes.size() - 1) {
                 return executeAny(query.substr(lexemes[1].begin, lexemes[lexemes.size() - 2].end - lexemes[1].begin) + ";", db, branch, sink, described, transaction);
             }
+        }
+        {
+            // map(lambda ...): a join
+            if (lambdamap::present(query)) return executeAny(lambdamap::rewrite(query), db, branch, sink, described, transaction);
         }
         {
             // table functions: their rows first, in temporary tables that the rewritten statement reads

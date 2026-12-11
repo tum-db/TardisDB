@@ -13,4 +13,5 @@ file(GLOB_RECURSE SRC_CC "tools/semanticAnalyser/*.cpp")
 # ---------------------------------------------------------------------------
 
 add_library(semanticAnalyser STATIC ${SRC_CC})
-target_link_libraries(semanticAnalyser dblib)
+# lambdas parse their bodies
+target_link_libraries(semanticAnalyser dblib sqlparser)

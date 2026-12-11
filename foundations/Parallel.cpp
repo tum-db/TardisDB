@@ -105,9 +105,9 @@ std::mutex resultMutex;
 
 } // end anonymous namespace
 
-void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function_t function)
+void runMorsels(size_t workers, size_t tuples, size_t positions, morsel_function_t function, size_t size)
 {
-    const size_t size = std::max<size_t>(1, morselSize);
+    size = std::max<size_t>(1, size);
     const size_t perPosition = (tuples + size - 1) / size;
     const size_t total = perPosition * positions;
     std::atomic<size_t> next(0);

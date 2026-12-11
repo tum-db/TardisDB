@@ -19,6 +19,7 @@
 #include "foundations/version_management.hpp"
 #include "runtime/Array.hpp"
 #include "runtime/SqlValues.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "sql/SqlTuple.hpp"
 
 using Sql::SqlType;
@@ -190,11 +191,14 @@ namespace {
 
 void storeType(Snapshot::Writer & out, SqlType type);
 
-/// Text and arrays point into the string pool; the snapshot holds their bytes instead
+/// Text and arrays point into the string pool, and lambdas are addresses; the snapshot holds their bytes (the text of a lambda) instead
 bool holdsPointer(SqlType type)
 {
-    return type.typeID == TypeID::TextID || type.typeID == TypeID::ArrayID;
+    return type.typeID == TypeID::TextID || type.typeID == TypeID::ArrayID || type.typeID == TypeID::LambdaID;
 }
+
+/// The bytes of a value that holds a pointer
+size_t pointerSize(SqlType type) { return type.typeID == TypeID::LambdaID ? 8 : 16; }
 
 /// A char or varchar holds its length, then up to its capacity of characters (char(1) the character itself)
 bool hasLength(SqlType type)
@@ -287,6 +291,11 @@ Payload classify(const uint8_t * slot, SqlType type)
         if (text.isInplace()) return {InPlace, {}};
         return {Outside, text.getView()};
     }
+    if (type.typeID == TypeID::LambdaID) {
+        auto * lambda = reinterpret_cast<const Lambdas::Lambda *>(static_cast<const Native::Sql::Numeric &>(*inner).value);
+        if (lambda == nullptr) return {InPlace, {}}; // the default of a column without NULL
+        return {Outside, Lambdas::text(lambda)};
+    }
     const auto handle = static_cast<const Native::Sql::Array &>(*inner).value;
     if (handle.data == nullptr) return {InPlace, {}};
     return {Outside, std::string_view(reinterpret_cast<const char *>(handle.data), handle.size())};
@@ -313,7 +322,7 @@ void storeWithPayloads(Snapshot::Writer & out, const uint8_t * data, size_t size
         }
         payloads.push_back(classify(data + offset, type));
         if (payloads.back().kind != InPlace) {
-            std::memset(copy.data() + offset, 0, 16);
+            std::memset(copy.data() + offset, 0, pointerSize(type));
         } else if (type.typeID == TypeID::TextID) {
             const uint8_t length = std::min<uint8_t>(copy[offset], 15); // then the characters
             std::memset(copy.data() + offset + 1 + length, 0, 15 - length);
@@ -331,11 +340,16 @@ void loadValue(Snapshot::Reader & in, uint8_t * slot, SqlType type)
     const uint8_t kind = in.u8();
     if (kind == InPlace) return;
     if (kind == Null) {
-        std::memset(slot, 0, 16); // the handle; the null indicator follows it
+        std::memset(slot, 0, pointerSize(type)); // the handle; the null indicator follows it
         return;
     }
     if (kind != Outside) corrupt("an unknown kind of value");
     const std::string bytes = in.string();
+    if (type.typeID == TypeID::LambdaID) {
+        const Lambdas::Lambda * lambda = Lambdas::parse(bytes, type.length);
+        std::memcpy(slot, &lambda, sizeof(lambda));
+        return;
+    }
     const size_t n = bytes.size();
     std::unique_ptr<uint8_t[]> data(new uint8_t[std::max<size_t>(n, 1)]);
     std::memcpy(data.get(), bytes.data(), n);
@@ -383,18 +397,20 @@ void storeType(Snapshot::Writer & out, SqlType type)
     out.u8(type.nullable);
     out.u8(type.padding[0]);
     out.u8(type.padding[1]);
+    if (type.typeID == TypeID::LambdaID) out.string(Lambdas::signature(type).text); // its id is of this process
 }
 
 SqlType loadType(Snapshot::Reader & in)
 {
     SqlType type;
     const uint8_t id = in.u8();
-    if (id > static_cast<uint8_t>(TypeID::ArrayID)) corrupt("an unknown type");
+    if (id > static_cast<uint8_t>(TypeID::LambdaID)) corrupt("an unknown type");
     type.typeID = static_cast<TypeID>(id);
     type.length = in.u32();
     type.nullable = in.u8() != 0;
     type.padding[0] = in.u8();
     type.padding[1] = in.u8();
+    if (type.typeID == TypeID::LambdaID) type.length = Lambdas::parseType(in.string()).length;
     return type;
 }
 

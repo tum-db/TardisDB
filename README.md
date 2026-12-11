@@ -308,6 +308,54 @@ as the database `tardisdb`. The `Dockerfile` at the top builds `pgserver` with L
 (`docker build -t tardisdb .`, `docker run --rm -p 127.0.0.1:5432:5432 tardisdb`); it has no
 authentication.
 
+## Lambda functions
+
+Functions are values: a column of type `lambda(T, ... -> T)` stores one per row, and its values can be called, passed to other
+lambdas, and partially applied (`test/lambda_test.cpp`). A type `T` of a parameter or of the result may itself be a function,
+`(T, ... -> T)`, which makes a lambda higher-order.
+
+```sql
+CREATE TABLE lambdas (id int,
+  f lambda(float, float, float -> float),
+  g lambda(float, float, float, (float, float, float -> float) -> float));
+INSERT INTO lambdas VALUES (1, lambda(x, y, z)(x + y * z), lambda(x, y, z, f)(abs(f(x, y, z)) * 0.9 + f(x, y, z)));
+
+-- the function of each row, applied to the function of each row
+SELECT l.id, avg(l.g(a.x, a.y, a.z, l.f)) FROM nums a, lambdas l GROUP BY l.id;
+
+-- an argument left open with _ gives a lambda of it: here lambda(x)(...), with y, z and f bound
+CREATE TABLE closures (fn lambda(float -> float));
+INSERT INTO closures SELECT l.g(_, a.y, a.z, l.f) FROM nums a, lambdas l WHERE a.id < 10;
+
+-- the map operator: each row of the first query with each row of functions of the second
+SELECT avg(result) FROM map(
+  lambda(a:[x:float, y:float, z:float], b:[f:(float, float, float -> float), g:(float, float, float, (float, float, float -> float) -> float)])
+    (b.g(a.x, a.y, a.z, b.f)),
+  (SELECT x, y, z FROM nums), (SELECT f, g FROM lambdas));
+```
+
+* **Types.** A lambda takes its types from where it is written: the column of `INSERT`, `UPDATE`, `COPY` or `DEFAULT`, the
+  parameter it is passed to, or `CAST(lambda(x)(x + 1) AS lambda(float -> float))`. Its body is checked then, and refers to its
+  parameters only. `float` is `float8`, strings are `text`; arguments take the types of the parameters, as assignments do those
+  of the result. Equal lambdas of one type are one value, which `=`, `GROUP BY` and joins compare.
+* **Calls.** `t.f(x)` calls the column `f` of `t`, `f(x)` one that no built-in function hides; wherever an expression may
+  stand, also over groups (`t.f(sum(x)) ... GROUP BY t.f`). A call of a NULL lambda is NULL; NULL arguments reach the body.
+* **Partial application.** The values of the given arguments become constants of the body (`5::float8`), and the calls of given
+  lambdas are replaced by their bodies. An argument that such a body reads several times stays a call,
+  `(CAST(lambda(x)(x * x) AS lambda(float8 -> float8)))(y + 1)`, so that it is computed once.
+* **Evaluation.** The analysis of a lambda, when it is written, also generates its LLVM code, which the lambda stores; a call
+  takes this code on demand. A higher-order lambda is code of its own, too: it gets the lambdas passed to it as arguments and
+  calls their code. The first call links the code it needs and compiles it, once per process. Where a lambda is called for
+  many rows, the code of the lambdas passed to it is linked into its own and inlined, a function per combination; with many
+  combinations and few rows, the functions of the single lambdas do. In a cross product the workers of the query share the
+  compilation of the lambdas of its build side before they go on with the tuples, of which they collect blocks, so that each
+  lambda is called for a block of tuples at once.
+* **map** joins both queries; a table's name may replace a query, and the columns of the rows may be left out, `lambda(a, b)(...)`.
+  It returns the columns of both and `result`.
+
+Lambdas live as long as the process, so a query that binds another constant per row leaves a lambda per row in memory. Snapshots
+and `COPY` write lambdas as their text, as the code holds addresses of the process; loading them generates it again.
+
 ## Web interface
 
 `benchmark/branch-native/web/server.py` serves a page with the branch graph, an SQL editor and the

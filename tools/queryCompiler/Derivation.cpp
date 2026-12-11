@@ -184,7 +184,7 @@ void Differentiator::derive(const Node & e, const Node & seed)
         }
         return;
     }
-    if (e.kind != Kind::Function) unsupported(Derivation::toSql(e));
+    if (e.kind != Kind::Function) unsupported(sqlExpressions::toSql(e));
     const std::string & f = e.name;
     auto unary = [&](Node derivative) { into(e, 0, std::move(derivative)); };
     if (f == "sig") {
@@ -227,80 +227,7 @@ void Differentiator::derive(const Node & e, const Node & seed)
     }
 }
 
-std::string quote(const std::string & text)
-{
-    std::string out = "'";
-    for (char ch : text) out += ch == '\'' ? std::string("''") : std::string(1, ch);
-    return out + "'";
-}
-
-std::string join(const std::vector<Node> & nodes, size_t from = 0)
-{
-    std::string out;
-    for (size_t i = from; i < nodes.size(); ++i) out += (i > from ? ", " : "") + toSql(nodes[i]);
-    return out;
-}
-
-std::string upper(std::string text)
-{
-    std::transform(text.begin(), text.end(), text.begin(), ::toupper);
-    return text;
-}
-
-/// The elements of an array constructor, nested ones without ARRAY
-std::string elements(const Node & array)
-{
-    std::string out = "[";
-    for (size_t i = 0; i < array.children.size(); ++i) {
-        const Node & c = array.children[i];
-        out += (i ? ", " : "") + (c.kind == Kind::Array ? elements(c) : toSql(c));
-    }
-    return out + "]";
-}
-
 } // namespace
-
-std::string toSql(const Node & n)
-{
-    const auto & c = n.children;
-    switch (n.kind) {
-        case Kind::Column: return n.table.empty() ? n.name : n.table + "." + n.name;
-        case Kind::Literal:
-            if (n.value == Native::Sql::nullLiteral) return "NULL";
-            if (n.quoted) return quote(n.value);
-            return !n.value.empty() && n.value[0] == '-' ? "(" + n.value + ")" : n.value;
-        case Kind::Array: return "ARRAY" + elements(n);
-        case Kind::Subscript: {
-            std::string out = toSql(c[0]);
-            for (size_t i = 1; i < c.size(); ++i) {
-                if (c[i].kind != Kind::Slice) { out += "[" + toSql(c[i]) + "]"; continue; }
-                auto bound = [](const Node & b) { return b.kind == Kind::Omitted ? std::string() : toSql(b); };
-                out += "[" + bound(c[i].children[0]) + ":" + bound(c[i].children[1]) + "]";
-            }
-            return out;
-        }
-        case Kind::Slice:
-        case Kind::Omitted: break;
-        case Kind::Function: return n.name + "(" + (n.value == "*" ? std::string("*") : join(c)) + ")";
-        case Kind::Operator:
-            if (c.size() == 1) {
-                if (n.name == "neg") return "(- " + toSql(c[0]) + ")";
-                if (n.name == "is null" || n.name == "is not null") return "(" + toSql(c[0]) + " " + upper(n.name) + ")";
-                return "(" + upper(n.name) + " " + toSql(c[0]) + ")";
-            }
-            return "(" + toSql(c[0]) + " " + upper(n.name) + " " + toSql(c[1]) + ")";
-        case Kind::Any: return "(" + toSql(c[0]) + " " + n.name + " " + upper(n.value) + " (" + toSql(c[1]) + "))";
-        case Kind::Row: return "(" + join(c) + ")";
-        case Kind::Between: return "(" + toSql(c[0]) + " BETWEEN " + toSql(c[1]) + " AND " + toSql(c[2]) + ")";
-        case Kind::In: return "(" + toSql(c[0]) + " IN (" + join(c, 1) + "))";
-        case Kind::Cast: {
-            std::string type = n.name;
-            if (!n.value.empty()) type.insert(std::min(type.find('['), type.size()), "(" + n.value + ")");
-            return "CAST(" + toSql(c[0]) + " AS " + type + ")";
-        }
-    }
-    throw semantic_sql_error("derivation: cannot write the expression");
-}
 
 std::string query(const std::string & table, const std::string & parameter, const std::string & expression)
 {

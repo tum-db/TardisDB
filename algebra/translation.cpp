@@ -250,6 +250,34 @@ public:
         _translated.push(std::make_unique<Physical::Expressions::Coalesce>(exp.getType(), std::move(arguments)));
     }
 
+    void visit(Logical::Expressions::LambdaCall & exp)
+    {
+        auto translate = [this](Logical::Expressions::Expression & e) {
+            e.accept(*this);
+            auto result = std::move(_translated.top());
+            _translated.pop();
+            return result;
+        };
+        auto lambda = translate(*exp._lambda);
+        std::vector<physical_expression_op_t> arguments;
+        for (auto & argument : exp._arguments) arguments.push_back(argument ? translate(*argument) : nullptr);
+        _translated.push(std::make_unique<Physical::Expressions::LambdaCall>(std::move(lambda), std::move(arguments), exp.getType()));
+    }
+
+    void visit(Logical::Expressions::Let & exp)
+    {
+        std::vector<std::pair<iu_p_t, physical_expression_op_t>> values;
+        for (size_t i = 0; i < exp._values.size(); ++i) {
+            exp._values[i]->accept(*this);
+            values.emplace_back(exp._attributes[i].get(), std::move(_translated.top()));
+            _translated.pop();
+        }
+        exp._body->accept(*this);
+        auto body = std::move(_translated.top());
+        _translated.pop();
+        _translated.push(std::make_unique<Physical::Expressions::Let>(std::move(values), std::move(body)));
+    }
+
 private:
     std::stack<physical_expression_op_t> _translated;
 };

@@ -15,6 +15,9 @@
 
 namespace Native {
 namespace Sql {
+
+class Value;
+
 namespace Arrays {
 
 using ::Sql::SqlType;
@@ -53,6 +56,7 @@ private:
 /// The arena of a query, which lives until the query ends (the plan that generated the code goes before)
 struct QueryArenas {
     std::unique_ptr<Arena> arena;
+    std::vector<std::shared_ptr<void>> resources; // what else the generated code refers to
 };
 
 /// While a query is compiled, its expressions compute arrays in the arena of its QueryArenas
@@ -66,6 +70,9 @@ private:
 
 /// \returns The arena of the query being compiled (one for all, so that a thread keeps allocating from its chunk)
 Arena * createQueryArena();
+
+/// \returns The arenas of the query (or lambda) being compiled, or nullptr
+QueryArenas * queryArenas();
 
 /// \returns The representation in the string pool (a handle that is not temporary)
 Handle persist(Handle handle);
@@ -217,6 +224,10 @@ Handle fromNumbers(const NumberArray & numbers, Arena * arena);
 
 enum class ElementwiseOp : int32_t { Add, Sub, Mul, Div, Pow };
 enum class MapOp : int32_t { Abs, Sig, Relu, ReluP, Tanh, Exp, Ln, Log10, Sqrt, Sin, Cos };
+
+/// x op y and f(x) of numbers
+double elementwise(ElementwiseOp op, double x, double y);
+double mapNumber(MapOp op, double x);
 
 /// Writes the result of a function of stored values (with NULL indicators and types as 64 bits) and \returns whether it is NULL
 extern "C" bool tardisArrayCall(uint32_t function, Arena * arena, uint64_t resultType, void * result,

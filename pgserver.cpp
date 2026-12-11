@@ -332,6 +332,7 @@ std::pair<int32_t, int16_t> pgType(const Sql::SqlType & type)
         case T::TextID: return {25, -1};
         case T::DateID: return {1082, 4};
         case T::TimestampID: return {1114, 8};
+        case T::LambdaID: return {25, -1}; // as its text
         default: return {705, -2}; // unknown
     }
 }
@@ -384,6 +385,7 @@ std::optional<std::string> formatValue(const Native::Sql::Value * value, const S
         case T::TimestampID: return formatTimestamp(static_cast<const Native::Sql::Timestamp *>(value)->value);
         case T::DoubleID: return Native::Sql::formatDouble(static_cast<const Native::Sql::Double *>(value)->value);
         case T::ArrayID: return static_cast<const Native::Sql::Array *>(value)->toString();
+        case T::LambdaID: return Native::Sql::toString(*value);
         default: throw std::runtime_error("cannot send a value of this type");
     }
 }
@@ -792,6 +794,7 @@ private:
             case T::TimestampID: return "timestamp without time zone";
             case T::DoubleID: return "double precision";
             case T::ArrayID: return typeName(Sql::toNotNullableTy(Sql::getElementTy(type))) + "[]";
+            case T::LambdaID: return Sql::Casts::typeName(type);
             default: return "unknown";
         }
     }
