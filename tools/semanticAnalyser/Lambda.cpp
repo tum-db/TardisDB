@@ -1,6 +1,7 @@
 #include "semanticAnalyser/Lambda.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -9,6 +10,7 @@
 #include <functional>
 #include <set>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "codegen/LLVMCompat.hpp"
@@ -607,6 +609,9 @@ const Lambda * intern(std::vector<std::string> parameters, Node body, uint32_t s
 /// Generates the LLVM code of the lambda, unless it has it
 static void generate(const Lambda & lambda);
 
+/// Notes the lambda for the statements that store lambdas (CompileAtInsert) while one runs
+static void created(const Lambda * lambda);
+
 const Lambda * parse(const std::string & text, uint32_t signatureId)
 {
     Registry & all = registry();
@@ -614,7 +619,10 @@ const Lambda * parse(const std::string & text, uint32_t signatureId)
     {
         std::shared_lock<std::shared_mutex> lock(all.latch);
         auto found = all.spelled.find(name);
-        if (found != all.spelled.end()) return found->second;
+        if (found != all.spelled.end()) {
+            created(found->second);
+            return found->second;
+        }
     }
     Node n = tardisParser::SQLParser::parseExpression(text);
     if (n.kind != Kind::Lambda) throw semantic_sql_error("'" + text + "' is not a lambda");
@@ -630,6 +638,7 @@ const Lambda * parse(const std::string & text, uint32_t signatureId)
     }
     const Lambda * lambda = intern(std::move(parameters), std::move(n.children.back()), signatureId);
     generate(*lambda);
+    created(lambda);
     std::unique_lock<std::shared_mutex> lock(all.latch);
     all.spelled.emplace(name, lambda);
     return lambda;
@@ -641,7 +650,8 @@ const std::string & text(const Lambda * lambda)
     return lambda == nullptr ? none : lambda->text;
 }
 
-const Lambda * bind(const Lambda & lambda, const std::vector<std::optional<Node>> & arguments)
+/// bind(), also for the code of a call, whose lambdas are not stored
+static const Lambda * bound(const Lambda & lambda, const std::vector<std::optional<Node>> & arguments)
 {
     const Signature & types = signature(Sql::getLambdaTy(lambda.signature));
     std::vector<Node> all;
@@ -661,6 +671,13 @@ const Lambda * bind(const Lambda & lambda, const std::vector<std::optional<Node>
     std::vector<std::string> parameters;
     for (size_t i = 0; i + 1 < reduced.children.size(); ++i) parameters.push_back(reduced.children[i].name);
     return intern(std::move(parameters), reducer.close(std::move(reduced.children.back())), parseType(reduced.value).length);
+}
+
+const Lambda * bind(const Lambda & lambda, const std::vector<std::optional<Node>> & arguments)
+{
+    const Lambda * result = bound(lambda, arguments);
+    created(result);
+    return result;
 }
 
 static Node lambdaConstant(const Lambda & lambda)
@@ -767,7 +784,7 @@ const Lambda * reduce(const Application & application)
         if (type.typeID == TypeID::LambdaID) arguments.emplace_back(lambdaConstant(**next++));
         else arguments.emplace_back();
     }
-    return Lambdas::bind(*application.lambda, arguments);
+    return bound(*application.lambda, arguments);
 }
 
 /// The code of lambdas in one module. A call of a lambda that is known when it is linked is replaced by the code of that lambda; the others go through the address of its function
@@ -1017,6 +1034,95 @@ void compile(const std::vector<Application> & applications)
     } catch (const std::exception &) {
         // the call of the lambda at fault will report it; the others are compiled when they are called
     }
+}
+
+namespace {
+
+/// The lambdas created while statements that store lambdas run
+struct Created {
+    std::atomic<size_t> statements{0};
+    std::mutex latch;
+    std::vector<const Lambda *> lambdas;
+};
+
+Created & createdLambdas()
+{
+    static auto * instance = new Created();
+    return *instance;
+}
+
+/// \returns Whether both functions of the lambda are compiled
+bool compiled(const Lambda * lambda)
+{
+    return lambda->code[0].load(std::memory_order_acquire) != nullptr && lambda->code[1].load(std::memory_order_acquire) != nullptr;
+}
+
+} // namespace
+
+static void created(const Lambda * lambda)
+{
+    Created & all = createdLambdas();
+    if (all.statements.load(std::memory_order_relaxed) == 0 || compiled(lambda)) return;
+    std::lock_guard<std::mutex> lock(all.latch);
+    all.lambdas.push_back(lambda);
+}
+
+CompileAtInsert::CompileAtInsert(bool stores) : _active(stores)
+{
+    if (_active) createdLambdas().statements.fetch_add(1);
+}
+
+CompileAtInsert::~CompileAtInsert()
+{
+    if (!_active) return;
+    // the statement failed: its lambdas are compiled at their first call
+    Created & all = createdLambdas();
+    std::lock_guard<std::mutex> lock(all.latch);
+    if (all.statements.fetch_sub(1) == 1) all.lambdas.clear();
+}
+
+void CompileAtInsert::finish()
+{
+    if (!_active) return;
+    _active = false;
+    Created & all = createdLambdas();
+    std::vector<const Lambda *> lambdas;
+    {
+        std::lock_guard<std::mutex> lock(all.latch);
+        if (all.statements.fetch_sub(1) != 1) return;
+        lambdas.swap(all.lambdas);
+    }
+    std::sort(lambdas.begin(), lambdas.end());
+    lambdas.erase(std::unique(lambdas.begin(), lambdas.end()), lambdas.end());
+    lambdas.erase(std::remove_if(lambdas.begin(), lambdas.end(), compiled), lambdas.end());
+    if (lambdas.empty()) return;
+    // both functions of each lambda, for arguments that are not NULL and for nullable ones
+    std::vector<Application> applications;
+    for (const Lambda * lambda : lambdas) {
+        applications.push_back({lambda, {}, false});
+        applications.push_back({lambda, {}, true});
+    }
+    const size_t perModule = 32;
+    const size_t modules = std::max<size_t>(std::min(Parallel::threads, (applications.size() + perModule - 1) / perModule), 1);
+    const size_t size = (applications.size() + modules - 1) / modules;
+    auto chunk = [&](size_t task) {
+        const size_t begin = task * size, end = std::min(applications.size(), begin + size);
+        if (begin < end) compile(std::vector<Application>(applications.begin() + begin, applications.begin() + end));
+    };
+    // in threads of their own: the code generation would leave the workers of queries slower (their LLVM contexts and memory)
+    std::vector<std::thread> threads;
+    for (size_t task = 1; task < modules; ++task) threads.emplace_back(chunk, task);
+    chunk(0);
+    for (std::thread & thread : threads) thread.join();
+}
+
+bool CompileAtInsert::stores(const std::string & sql)
+{
+    size_t i = 0;
+    while (i < sql.size() && std::isspace(static_cast<unsigned char>(sql[i]))) ++i;
+    std::string word;
+    while (i < sql.size() && std::isalpha(static_cast<unsigned char>(sql[i]))) word += static_cast<char>(std::tolower(static_cast<unsigned char>(sql[i++])));
+    return word == "insert" || word == "update" || word == "copy";
 }
 
 //-----------------------------------------------------------------------------

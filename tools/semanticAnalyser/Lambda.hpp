@@ -1,4 +1,4 @@
-// Lambda functions as values: the analysis of a lambda checks it against the signature of its type and generates its LLVM code, which the lambda stores; a call links the code of the lambdas it involves and compiles it
+// Lambda functions as values: the analysis of a lambda checks it against the signature of its type and generates its LLVM code, which the lambda stores; the statement that stores it compiles it (CompileAtInsert), a call links and compiles what is missing
 
 #pragma once
 
@@ -84,6 +84,24 @@ void * compile(const Application & application);
 
 /// Compiles these applications at once, except those another thread compiles
 void compile(const std::vector<Application> & applications);
+
+/// A statement that stores lambdas (INSERT, UPDATE, COPY): the lambdas created while it runs are compiled at its end, all at once
+class CompileAtInsert {
+public:
+    explicit CompileAtInsert(bool stores);
+    ~CompileAtInsert();
+    CompileAtInsert(const CompileAtInsert &) = delete;
+    CompileAtInsert & operator=(const CompileAtInsert &) = delete;
+
+    /// After the statement succeeded: compiles the lambdas, unless another such statement still runs, which then does
+    void finish();
+
+    /// \returns Whether the statement \p sql stores lambdas, by its first word
+    static bool stores(const std::string & sql);
+
+private:
+    bool _active;
+};
 
 /// A call of lambdas in generated code: the functions it has called, by the lambda and its arguments of lambda type
 struct CallSite {

@@ -47,6 +47,7 @@
 #include "queryExecutor/queryExecutor.hpp"
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
+#include "semanticAnalyser/Lambda.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
 #include "sql/SqlCasts.hpp"
@@ -1252,7 +1253,9 @@ namespace QueryCompiler {
             execute(query, db, "master", [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
             return clock.finish();
         }
+        Lambdas::CompileAtInsert compileAtInsert(Lambdas::CompileAtInsert::stores(query));
         compileAndExecuteStatement(query, db, callbackFunction);
+        compileAtInsert.finish();
         return clock.finish();
     }
 
@@ -4015,6 +4018,7 @@ namespace QueryCompiler {
                             const std::function<void(const StatementResult &)> & described,
                             const Transaction * transaction) {
         timing::Statement clock;
+        Lambdas::CompileAtInsert compileAtInsert(Lambdas::CompileAtInsert::stores(query));
         bool analyze = false, verbose = false;
         std::string explained;
         StatementResult result = explain::parse(query, analyze, verbose, explained)
@@ -4041,6 +4045,7 @@ namespace QueryCompiler {
             }
             underCatalog(pending->done);
         }
+        compileAtInsert.finish();
         if (clock.outer) result.timing = clock.finish();
         return result;
     }

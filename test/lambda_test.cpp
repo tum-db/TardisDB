@@ -326,7 +326,7 @@ namespace {
     }
 
     TEST_F(LambdaTest, StoredCode) {
-        // the analysis generates the LLVM code of a lambda, also of a higher-order one, which calls compile later
+        // the analysis generates the LLVM code of a lambda, also of a higher-order one; the INSERT compiles it
         const uint32_t first = Lambdas::parseType("lambda(float8, float8 -> float8)").length;
         const uint32_t second = Lambdas::parseType("lambda(float8, float8, (float8, float8 -> float8) -> float8)").length;
         exec("CREATE TABLE f ( k integer, f lambda(float8, float8 -> float8) );");
@@ -346,8 +346,8 @@ namespace {
         std::vector<std::string> code;
         for (auto * lambda : lambdas) {
             EXPECT_FALSE(lambda->llvm.empty()) << lambda->text;
-            EXPECT_EQ(lambda->code[0].load(), nullptr) << lambda->text;
-            EXPECT_EQ(lambda->code[1].load(), nullptr) << lambda->text;
+            EXPECT_NE(lambda->code[0].load(), nullptr) << lambda->text;
+            EXPECT_NE(lambda->code[1].load(), nullptr) << lambda->text;
             code.push_back(lambda->llvm);
         }
         // more combinations than are inlined: the others take the functions as arguments; with and without NULL
@@ -372,6 +372,31 @@ namespace {
         exec("CREATE TABLE choose ( h lambda(float8, (float8, float8 -> float8) -> (float8 -> float8)), a lambda((float8 -> float8), float8 -> float8) );");
         exec("INSERT INTO choose VALUES (lambda(x, g)(g(x, _)), lambda(f, x)(f(x) * 2));");
         EXPECT_EQ(query("SELECT a(h(x, fo.f), y) FROM choose, n, fo WHERE fo.id = 1 AND x = 3;"), (rows_t{"(14)"}));
+    }
+
+    TEST_F(LambdaTest, CompiledAtInsert) {
+        // the lambdas that INSERT, UPDATE and COPY store are compiled at the end of the statement; others at their first call
+        const uint32_t unary = Lambdas::parseType("lambda(float8 -> float8)").length;
+        auto compiled = [&](const std::string & text) {
+            const Lambdas::Lambda * lambda = Lambdas::parse(text, unary);
+            EXPECT_EQ(lambda->code[0].load() != nullptr, lambda->code[1].load() != nullptr) << text;
+            return lambda->code[1].load() != nullptr;
+        };
+        EXPECT_FALSE(compiled("lambda(x)(x * 17::float8)"));
+        EXPECT_EQ(query("SELECT f(x, _) FROM fo, n WHERE id = 1 AND x = 3;"), (rows_t{"(lambda(y)(3::float8 + y))"}));
+        EXPECT_FALSE(compiled("lambda(y)(3::float8 + y)"));
+
+        exec("CREATE TABLE one ( k integer, fn lambda(float8 -> float8) );");
+        exec("INSERT INTO one VALUES (1, lambda(x)(x * 17::float8));");
+        EXPECT_TRUE(compiled("lambda(x)(x * 17::float8)"));
+        exec("INSERT INTO one SELECT 2, f(x, _) FROM fo, n WHERE id = 1 AND x = 1;");
+        EXPECT_TRUE(compiled("lambda(y)(1::float8 + y)"));
+        EXPECT_FALSE(compiled("lambda(y)(3::float8 + y)"));
+        exec("UPDATE one SET fn = lambda(x)(x - 23::float8) WHERE k = 1;");
+        EXPECT_TRUE(compiled("lambda(x)(x - 23::float8)"));
+        EXPECT_NE(error("INSERT INTO one VALUES (3, lambda(x)(x / 29::float8), 'too many');"), "");
+        EXPECT_FALSE(compiled("lambda(x)(x / 29::float8)"));
+        EXPECT_EQ(query("SELECT k, one.fn(2) FROM one;"), (rows_t{"(1, -21)", "(2, 3)"}));
     }
 
     TEST_F(LambdaTest, CrossProducts) {

@@ -345,7 +345,9 @@ SELECT avg(result) FROM map(
   `(CAST(lambda(x)(x * x) AS lambda(float8 -> float8)))(y + 1)`, so that it is computed once.
 * **Evaluation.** The analysis of a lambda, when it is written, also generates its LLVM code, which the lambda stores; a call
   takes this code on demand. A higher-order lambda is code of its own, too: it gets the lambdas passed to it as arguments and
-  calls their code. The first call links the code it needs and compiles it, once per process. Where a lambda is called for
+  calls their code. `INSERT`, `UPDATE` and `COPY` compile the lambdas they store at their end, both functions of each (for
+  arguments with and without NULL), in parallel; other lambdas, such as those that a query binds or a snapshot loads, are
+  compiled at their first call. Code is compiled once per process. Where a lambda is called for
   many rows, the code of the lambdas passed to it is linked into its own and inlined, a function per combination; with many
   combinations and few rows, the functions of the single lambdas do. In a cross product the workers of the query share the
   compilation of the lambdas of its build side before they go on with the tuples, of which they collect blocks, so that each
