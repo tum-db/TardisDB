@@ -308,6 +308,36 @@ as the database `tardisdb`. The `Dockerfile` at the top builds `pgserver` with L
 (`docker build -t tardisdb .`, `docker run --rm -p 127.0.0.1:5432:5432 tardisdb`); it has no
 authentication.
 
+## Foreign keys
+
+`CREATE TABLE` declares foreign keys, with `REFERENCES` after a column or as `FOREIGN KEY ( ... ) REFERENCES`
+(`test/foreign_key_test.cpp`):
+
+```sql
+CREATE TABLE customer (c_id integer NOT NULL, name text, PRIMARY KEY (c_id));
+CREATE TABLE orders (o_id integer NOT NULL, o_c_id integer REFERENCES customer ON DELETE CASCADE);
+CREATE TABLE notes (n_c_id integer, CONSTRAINT notes_customer FOREIGN KEY (n_c_id) REFERENCES customer (c_id)
+  ON DELETE SET NULL ON UPDATE CASCADE);
+```
+
+* **Declaration.** Without columns, a foreign key references the primary key of the table; the columns have the same
+  types. `ON DELETE` and `ON UPDATE` take `NO ACTION` (the default), `RESTRICT`, `CASCADE` or `SET NULL`; `SET DEFAULT`,
+  `MATCH`, `DEFERRABLE` and `ALTER TABLE ... ADD CONSTRAINT` are not supported. A key with a NULL in one of its columns
+  is not checked (`MATCH SIMPLE`). The columns of a foreign key cannot be dropped or change their type.
+* **Branches.** A write in a branch is checked against the rows that branch sees, and the actions write in that branch
+  only: a `DELETE` in `b17` cascades in `b17`, while main keeps its rows.
+* **When.** Each row is checked as it is written. The rows of one `INSERT` (and of each piece of a `COPY`) are checked
+  together first, so they may reference each other and a violation inserts none of them. `NO ACTION` is checked like
+  `RESTRICT`, at the row; an `UPDATE` or `DELETE` that fails keeps the rows it wrote before, as with other errors of
+  these statements, unless it runs in a transaction, which `ROLLBACK` discards.
+* **Merges.** `MERGE` checks the foreign keys of the merged tables. A row that the merge writes and that references a
+  key missing afterwards is a conflict, and so is a key the merge removes under `RESTRICT` or `NO ACTION`; then
+  nothing is merged. Under `CASCADE` and `SET NULL`, the target's rows take the action ("..., 2 by foreign keys"). The
+  commit of a transaction fails in the same way.
+* Primary keys are still not enforced: a key that two rows hold stays referenced while one of them is left. Writes of
+  tables with foreign keys run one at a time; snapshots keep the foreign keys, and `pgserver` reports violations with
+  SQLSTATE 23503.
+
 ## Lambda functions
 
 Functions are values: a column of type `lambda(T, ... -> T)` stores one per row, and its values can be called, passed to other

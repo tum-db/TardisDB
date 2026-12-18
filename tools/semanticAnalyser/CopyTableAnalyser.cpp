@@ -5,6 +5,7 @@
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "semanticAnalyser/CopyFormat.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "queryCompiler/QueryContext.hpp"
 
@@ -17,6 +18,7 @@
 #include <exception>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <sstream>
 
 namespace semanticalAnalysis {
@@ -173,7 +175,16 @@ namespace semanticalAnalysis {
                 while (next < chunks.size() && converted[next]) {
                     Piece piece = std::move(ready[next]);
                     lock.unlock();
-                    for (auto & tuple : piece.tuples) insert_tuple_with_branchId(*tuple, table, context, branch);
+                    {
+                        // a piece at a time: its rows may reference each other and those before
+                        std::optional<ForeignKeys::InsertBatch> batch;
+                        if (!table._references.empty()) {
+                            std::vector<const Native::Sql::SqlTuple *> rows;
+                            for (auto & tuple : piece.tuples) rows.push_back(&*tuple);
+                            batch.emplace(table, branch, rows);
+                        }
+                        for (auto & tuple : piece.tuples) insert_tuple_with_branchId(*tuple, table, context, branch);
+                    }
                     rows += piece.tuples.size();
                     lock.lock();
                     garbage[piece.worker].push_back(std::move(piece));

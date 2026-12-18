@@ -60,11 +60,22 @@ namespace semanticalAnalysis {
         std::string value;
     };
 
+    /// FOREIGN KEY ( columns ) REFERENCES table [ ( columns ) ] [ ON DELETE action ] [ ON UPDATE action ], or REFERENCES after a column
+    struct ForeignKeySpec {
+        std::string name;                    // of CONSTRAINT name, or empty
+        std::vector<std::string> columns;
+        std::string table;
+        std::vector<std::string> referenced; // empty: the primary key of the table
+        std::string onDelete = "no action";  // no action, restrict, cascade or set null
+        std::string onUpdate = "no action";
+    };
+
     struct CreateTableStatement {
         std::string tableName;
         std::vector<ColumnSpec> columns;
         std::vector<std::string> primaryKey; // the columns of PRIMARY KEY ( ... ), if any
         bool ifNotExists = false;            // CREATE TABLE IF NOT EXISTS: nothing if the table exists
+        std::vector<ForeignKeySpec> foreignKeys;
     };
     struct CreateBranchStatement {
         std::string branchName;

@@ -16,6 +16,7 @@
 
 #include "foundations/Database.hpp"
 #include "foundations/StringPool.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "runtime/Array.hpp"
 #include "runtime/SqlValues.hpp"
@@ -28,7 +29,7 @@ using TypeID = Sql::SqlType::TypeID;
 namespace {
 
 const char magic[8] = {'T', 'A', 'R', 'D', 'I', 'S', 'D', 'B'};
-constexpr uint32_t formatVersion = 1;
+constexpr uint32_t formatVersion = 2; // 2: foreign keys at the end; 1 is read too
 
 #if LAZY_MEMBERSHIP
 constexpr uint8_t lazyMembership = 1;
@@ -872,6 +873,20 @@ void Snapshot::store(Database & db, const std::string & path)
                 }
             }
         }
+
+        // the foreign keys
+        out.u64(db._foreignKeys.size());
+        for (auto & key : db._foreignKeys) {
+            out.string(key->name);
+            out.string(key->childName);
+            out.string(key->parentName);
+            for (auto * columns : {&key->columns, &key->referenced}) {
+                out.u64(columns->size());
+                for (size_t column : *columns) out.u64(column);
+            }
+            out.u8(static_cast<uint8_t>(key->onDelete));
+            out.u8(static_cast<uint8_t>(key->onUpdate));
+        }
         out.finish();
     } catch (...) {
         std::remove(temporary.c_str());
@@ -897,7 +912,8 @@ std::unique_ptr<Database> Snapshot::load(const std::string & path)
     char head[sizeof(magic)];
     in.bytes(head, sizeof(head));
     if (std::memcmp(head, magic, sizeof(magic)) != 0) corrupt("it does not start with TARDISDB");
-    if (in.u32() != formatVersion) throw std::runtime_error("the snapshot has another format version");
+    const uint32_t version = in.u32();
+    if (version != 1 && version != formatVersion) throw std::runtime_error("the snapshot has another format version");
     if (in.u8() != lazyMembership) {
         throw std::runtime_error(std::string("the snapshot was stored by a build ") + (lazyMembership ? "without" : "with") + " LAZY_MEMBERSHIP");
     }
@@ -966,6 +982,30 @@ std::unique_ptr<Database> Snapshot::load(const std::string & path)
                 bases[tid] = loadTuple(in, layout);
             }
         }
+    }
+
+    for (uint64_t n = version >= 2 ? in.count() : 0; n > 0; --n) {
+        auto key = std::make_unique<ForeignKeys::ForeignKey>();
+        key->name = in.string();
+        key->childName = in.string();
+        key->parentName = in.string();
+        auto child = db->_tables.find(key->childName), parent = db->_tables.find(key->parentName);
+        if (child == db->_tables.end() || parent == db->_tables.end()) corrupt("a foreign key of no table");
+        key->child = child->second.get();
+        key->parent = parent->second.get();
+        for (auto [columns, table] : {std::make_pair(&key->columns, key->child), std::make_pair(&key->referenced, key->parent)}) {
+            columns->resize(in.count());
+            for (size_t & column : *columns) {
+                column = in.u64();
+                if (column >= table->getColumnCount()) corrupt("a foreign key of no column");
+            }
+        }
+        if (key->columns.empty() || key->columns.size() != key->referenced.size()) corrupt("a foreign key of the wrong number of columns");
+        const uint8_t onDelete = in.u8(), onUpdate = in.u8();
+        if (onDelete > static_cast<uint8_t>(ForeignKeys::Action::SetNull) || onUpdate > static_cast<uint8_t>(ForeignKeys::Action::SetNull)) corrupt("an unknown action of a foreign key");
+        key->onDelete = static_cast<ForeignKeys::Action>(onDelete);
+        key->onUpdate = static_cast<ForeignKeys::Action>(onUpdate);
+        ForeignKeys::add(*db, std::move(key));
     }
     in.expectEnd();
     return db;

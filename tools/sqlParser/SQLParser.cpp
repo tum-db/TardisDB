@@ -899,6 +899,97 @@ namespace tardisParser {
         stmt.columns.back().nullable = false;
     }
 
+    /// \returns The names of a list of columns, after its '('
+    static std::vector<std::string> columnList(Tokenizer & tokenizer) {
+        std::vector<std::string> names;
+        for (auto & column : readList(tokenizer)) {
+            if (column.type != Type::identifier) throw syntactical_error("Expected column name, found '" + column.value + "'");
+            names.push_back(column.value);
+        }
+        return names;
+    }
+
+    /// Reads the action after ON DELETE or ON UPDATE: NO ACTION, RESTRICT, CASCADE or SET NULL
+    static std::string referentialAction(Tokenizer & tokenizer) {
+        const Token token = tokenizer.next();
+        if (isWord(token, "cascade")) return "cascade";
+        if (isWord(token, "restrict")) return "restrict";
+        if (isWord(token, "no")) {
+            const Token action = tokenizer.next();
+            if (!isWord(action, "action")) throw syntactical_error("Expected ACTION after NO, found '" + action.value + "'");
+            return "no action";
+        }
+        if (isWord(token, "set")) {
+            const Token what = tokenizer.next();
+            if (isWord(what, "null")) return "set null";
+            if (isWord(what, "default")) throw syntactical_error("SET DEFAULT of a foreign key is not supported: columns of CREATE TABLE have no defaults");
+            throw syntactical_error("Expected NULL after SET, found '" + what.value + "'");
+        }
+        throw syntactical_error("Expected NO ACTION, RESTRICT, CASCADE or SET NULL, found '" + token.value + "'");
+    }
+
+    /// Reads the rest of REFERENCES table [ ( columns ) ] [ ON DELETE action ] [ ON UPDATE action ]; \returns The token after it
+    static Token references(Tokenizer & tokenizer, ForeignKeySpec & key) {
+        const Token table = tokenizer.next();
+        if (table.type != Type::identifier) throw syntactical_error("Expected table name, found '" + table.value + "'");
+        key.table = table.value;
+        Token token = tokenizer.next();
+        if (token.equalsControlSymbol(controlSymbols::openBracket)) {
+            key.referenced = columnList(tokenizer);
+            token = tokenizer.next();
+        }
+        bool onDelete = false, onUpdate = false;
+        while (isWord(token, "on")) {
+            const Token event = tokenizer.next();
+            if (isWord(event, "delete") && !onDelete) {
+                key.onDelete = referentialAction(tokenizer);
+                onDelete = true;
+            } else if (isWord(event, "update") && !onUpdate) {
+                key.onUpdate = referentialAction(tokenizer);
+                onUpdate = true;
+            } else {
+                throw syntactical_error("Expected DELETE or UPDATE after ON, found '" + event.value + "'");
+            }
+            token = tokenizer.next();
+        }
+        if (isWord(token, "match") || isWord(token, "deferrable") || isWord(token, "initially")) {
+            throw syntactical_error(token.value + " of a foreign key is not supported");
+        }
+        return token;
+    }
+
+    /// Reads the constraints of a column from REFERENCES (\p token) on: further REFERENCES, NOT NULL, NULL and PRIMARY KEY, up to ',' or ')'
+    static void columnConstraints(Tokenizer & tokenizer, ParsingContext & context, Token token) {
+        CreateTableStatement & stmt = *context.createTableStmt;
+        for (;;) {
+            if (isWord(token, "references")) {
+                ForeignKeySpec key;
+                key.columns.push_back(stmt.columns.back().name);
+                token = references(tokenizer, key);
+                stmt.foreignKeys.push_back(std::move(key));
+                continue;
+            }
+            if (token.equalsKeyword(Keyword::Not)) {
+                const Token null = tokenizer.next();
+                if (!null.equalsKeyword(Keyword::Null)) throw syntactical_error("Expected 'NULL', found '" + null.value + "'");
+                stmt.columns.back().nullable = false;
+            } else if (token.equalsKeyword(Keyword::Null)) {
+                stmt.columns.back().nullable = true;
+            } else if (isWord(token, "primary")) {
+                columnPrimaryKey(tokenizer, stmt);
+            } else if (token.equalsControlSymbol(controlSymbols::closeBracket)) {
+                context.state = State::CreateTableColumnsEnd;
+                return;
+            } else if (token.equalsControlSymbol(controlSymbols::separator)) {
+                context.state = State::CreateTableColumnSeperator;
+                return;
+            } else {
+                throw syntactical_error("Expected ',' , ')', found '" + token.value + "'");
+            }
+            token = tokenizer.next();
+        }
+    }
+
     /// \returns The format of COPY named by \p token: text, csv or tbl
     static std::string copyFormat(const Token & token) {
         if (isWord(token, "csv") || isWord(token, "tbl") || isWord(token, "text")) {
@@ -1472,8 +1563,40 @@ namespace tardisParser {
                 }
                 break;
             case State::CreateTableColumnsBegin:
-            case State::CreateTableColumnSeperator:
-                if (isWord(token, "primary")) {
+            case State::CreateTableColumnSeperator: {
+                std::string constraint; // CONSTRAINT name before PRIMARY KEY or FOREIGN KEY
+                Token current = token;
+                if (isWord(current, "constraint")) {
+                    const Token name = tokenizer.next();
+                    if (name.type != Type::identifier) throw syntactical_error("Expected constraint name, found '" + name.value + "'");
+                    constraint = name.value;
+                    current = tokenizer.next();
+                    if (!isWord(current, "primary") && !isWord(current, "foreign")) {
+                        throw syntactical_error("Expected PRIMARY KEY or FOREIGN KEY, found '" + current.value + "'");
+                    }
+                }
+                if (isWord(current, "foreign")) {
+                    auto & stmt = *context.createTableStmt;
+                    const Token key = tokenizer.next();
+                    const Token open = tokenizer.next();
+                    if (!isWord(key, "key") || !open.equalsControlSymbol(controlSymbols::openBracket)) {
+                        throw syntactical_error("Expected 'KEY (' after 'FOREIGN'");
+                    }
+                    ForeignKeySpec foreignKey;
+                    foreignKey.name = constraint;
+                    foreignKey.columns = columnList(tokenizer);
+                    const Token refs = tokenizer.next();
+                    if (!isWord(refs, "references")) throw syntactical_error("Expected REFERENCES, found '" + refs.value + "'");
+                    const Token next = references(tokenizer, foreignKey);
+                    stmt.foreignKeys.push_back(std::move(foreignKey));
+                    if (next.equalsControlSymbol(controlSymbols::closeBracket)) {
+                        context.state = CreateTableColumnsEnd;
+                    } else if (next.equalsControlSymbol(controlSymbols::separator)) {
+                        context.state = CreateTableColumnSeperator;
+                    } else {
+                        throw syntactical_error("Expected ',' or ')', found '" + next.value + "'");
+                    }
+                } else if (isWord(current, "primary")) {
                     auto & stmt = *context.createTableStmt;
                     Token key = tokenizer.next();
                     Token open = tokenizer.next();
@@ -1501,6 +1624,7 @@ namespace tardisParser {
                     throw syntactical_error("Expected column name, found '" + token.value + "'");
                 }
                 break;
+            }
             case State::CreateTableColumnName:
                 if (token.type == Type::identifier) {
                     std::string lowercase_token_value;
@@ -1530,6 +1654,11 @@ namespace tardisParser {
                 }
                 context.createTableStmt->columns.back().length = 0;
                 context.createTableStmt->columns.back().precision = 0;
+                if (isWord(token, "references")) {
+                    context.createTableStmt->columns.back().nullable = true;
+                    columnConstraints(tokenizer, context, token);
+                    break;
+                }
                 if (token.equalsKeyword(Keyword::Not)) {
                     context.state = CreateTableTypeNot;
                     break;
@@ -1591,6 +1720,11 @@ namespace tardisParser {
                 if (typeSuffix(tokenizer, token, context.createTableStmt->columns.back().type)) {
                     break;
                 }
+                if (isWord(token, "references")) {
+                    context.createTableStmt->columns.back().nullable = true;
+                    columnConstraints(tokenizer, context, token);
+                    break;
+                }
                 if (token.equalsKeyword(Keyword::Not)) {
                     context.state = CreateTableTypeNot;
                     break;
@@ -1625,6 +1759,10 @@ namespace tardisParser {
             case State::CreateTableTypeNotNull:
                 if (isWord(token, "primary")) {
                     columnPrimaryKey(tokenizer, *context.createTableStmt);
+                    break;
+                }
+                if (isWord(token, "references")) {
+                    columnConstraints(tokenizer, context, token);
                     break;
                 }
                 if (token.equalsControlSymbol(controlSymbols::closeBracket)) {

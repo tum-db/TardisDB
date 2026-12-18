@@ -1,10 +1,12 @@
 #include "algebra/physical/Insert.hpp"
 #include "sql/SqlUtils.hpp"
 #include "sql/SqlValues.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "codegen/LLVMCompat.hpp"
 
 #include <deque>
+#include <optional>
 #include <iostream>
 
 #include "algebra/logical/operators.hpp"
@@ -32,6 +34,15 @@ namespace Algebra {
             genInsertCall((void *)&insert_tuple_with_branchId);
         }
 
+        /// Inserts the rows of VALUES into a table with foreign keys, whose references are checked for all rows first
+        static void insert_checked_tuples(void ** tuples, size_t count, Table * table, QueryContext * context, branch_id_t branch)
+        {
+            std::vector<const Native::Sql::SqlTuple *> rows(count);
+            for (size_t i = 0; i < count; ++i) rows[i] = static_cast<const Native::Sql::SqlTuple *>(tuples[i]);
+            ForeignKeys::InsertBatch batch(*table, branch, rows);
+            for (size_t i = 0; i < count; ++i) insert_tuple_with_branchId(*static_cast<Native::Sql::SqlTuple *>(tuples[i]), *table, *context, branch);
+        }
+
         void Insert::genInsertCall(void *funcPtr) {
             llvm::FunctionType * funcTy = llvm::TypeBuilder<tid_t (void *, void *, void *, branch_id_t), false>::get(_codeGen.getLLVMContext());
             llvm::Function * func = LLVMCompat::getOrInsertFunction(getThreadLocalCodeGen().getCurrentModuleGen().getModule(), "insert_tuple_with_binding", funcTy);
@@ -44,6 +55,15 @@ namespace Algebra {
             array->pointers.assign(tuples.begin(), tuples.end());
             void ** pointers = array->pointers.data();
             _context.executionContext.acquireResource(std::move(array));
+
+            if (!table._references.empty()) {
+                llvm::FunctionType * checkedTy = llvm::TypeBuilder<void (void *, size_t, void *, void *, branch_id_t), false>::get(_codeGen.getLLVMContext());
+                llvm::Function * checked = LLVMCompat::getOrInsertFunction(getThreadLocalCodeGen().getCurrentModuleGen().getModule(), "insert_checked_tuples", checkedTy);
+                getThreadLocalCodeGen().getCurrentModuleGen().addFunctionMapping(checked, (void *)&insert_checked_tuples);
+                _codeGen->CreateCall(checked, {cg_ptr8_t::fromRawPointer(pointers), cg_size_t(tuples.size()), cg_ptr8_t::fromRawPointer(&table),
+                                               _codeGen.getCurrentFunctionGen().getArg(1), cg_u32_t(branchId)});
+                return;
+            }
 
             auto & llvmContext = _codeGen.getLLVMContext();
             llvm::Type * pointerTy = LLVMCompat::getInt8PtrTy(llvmContext);
@@ -89,6 +109,12 @@ namespace Algebra {
         /// Inserts the rows into the branch, after the query
         static void insert_query_rows(InsertRows * rows, Table * table, QueryContext * context, branch_id_t branchId)
         {
+            std::optional<ForeignKeys::InsertBatch> batch;
+            if (!table->_references.empty()) {
+                std::vector<const Native::Sql::SqlTuple *> all;
+                for (auto & row : rows->rows) all.push_back(row.get());
+                batch.emplace(*table, branchId, all);
+            }
             for (auto & row : rows->rows) insert_tuple_with_branchId(*row, *table, *context, branchId);
             context->executionContext.affectedRows = rows->rows.size();
             rows->rows.clear();

@@ -13,6 +13,7 @@
 #include "codegen/LLVMCompat.hpp"
 
 #include "foundations/exceptions.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "runtime/SqlValues.hpp"
 #include "third_party/ART/Tree.h"
 #include "foundations/version_management.hpp"
@@ -937,6 +938,8 @@ BranchIndex * Table::getIndex(size_t column, branch_id_t branch) const
 
 //-----------------------------------------------------------------------------
 // Database
+
+Database::~Database() = default;
 
 Database::Database() :
     _next_branch_id(master_branch_id)

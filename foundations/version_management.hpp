@@ -182,6 +182,12 @@ private:
 /// \returns The tuple of a chain element of tid (see BranchReader::visible)
 std::unique_ptr<Native::Sql::SqlTuple> load_version(tid_t tid, Table & table, const void * element);
 
+/// \returns The version of the tuple that the branch of the reader sees (its bitmap consulted), or nullptr
+std::unique_ptr<Native::Sql::SqlTuple> load_visible(tid_t tid, Table & table, const BranchReader & reader);
+
+/// \returns The columns with the tuple's values, as errors show keys: (a, b)=(1, 2)
+std::string describe_key(const Table & table, const std::vector<size_t> & columns, const Native::Sql::SqlTuple & tuple);
+
 /// \returns The tuple of the tuple data of a version, with the default of every column added after it
 std::unique_ptr<Native::Sql::SqlTuple> load_tuple_data(const Table & table, const void * data);
 
@@ -222,6 +228,7 @@ struct MergeResult {
     size_t deleted = 0;
     std::vector<std::string> conflicts; // nothing has been merged if there are any
     size_t resolved = 0;                // conflicts resolved by the policy
+    size_t cascaded = 0;                // tuples deleted or updated by the actions of foreign keys
 };
 
 /// What a merge does with a conflict: fail (nothing is merged), keep the target's side or take the

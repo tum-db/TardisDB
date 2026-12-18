@@ -4,8 +4,10 @@
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "semanticAnalyser/Lambda.hpp"
+#include "foundations/ForeignKeys.hpp"
 
 #include <map>
+#include <optional>
 
 namespace semanticalAnalysis {
 
@@ -32,6 +34,60 @@ namespace semanticalAnalysis {
                 throw semantic_sql_error("primary key column '" + key + "' does not exist");
         }
 
+        // foreign keys: the referenced table (or this one) and the columns, of the same types; names and referenced columns are filled in
+        std::vector<std::string> keyNames;
+        for (auto & key : db._foreignKeys) keyNames.push_back(key->name);
+        auto typeOf = [&](const std::string & column) -> std::optional<Sql::SqlType> {
+            for (auto & spec : stmt->columns) if (spec.name == column) return toColumnType(spec);
+            return std::nullopt;
+        };
+        for (auto & key : stmt->foreignKeys) {
+            const bool self = key.table == stmt->tableName;
+            Table * parent = nullptr;
+            if (!self) {
+                auto found = db.getTables().find(key.table);
+                if (found == db.getTables().end()) throw semantic_sql_error("table '" + key.table + "' referenced by a foreign key does not exist");
+                parent = found->second.get();
+            }
+            if (key.referenced.empty()) key.referenced = self ? stmt->primaryKey : parent->getPrimaryKey();
+            if (key.referenced.empty()) throw semantic_sql_error("table '" + key.table + "' has no primary key: name the columns a foreign key references");
+            if (key.referenced.size() != key.columns.size())
+                throw semantic_sql_error("a foreign key of " + std::to_string(key.columns.size()) + " columns references " + std::to_string(key.referenced.size()));
+            for (size_t i = 0; i < key.columns.size(); ++i) {
+                auto type = typeOf(key.columns[i]);
+                if (!type) throw semantic_sql_error("column '" + key.columns[i] + "' of a foreign key does not exist");
+                if (std::count(key.columns.begin(), key.columns.end(), key.columns[i]) > 1)
+                    throw semantic_sql_error("column '" + key.columns[i] + "' appears twice in a foreign key");
+                std::optional<Sql::SqlType> referencedType;
+                if (self) {
+                    referencedType = typeOf(key.referenced[i]);
+                } else {
+                    try {
+                        referencedType = parent->getCI(key.referenced[i])->type; // a column of CREATE TABLE
+                    } catch (const std::out_of_range &) { }
+                }
+                if (!referencedType) throw semantic_sql_error("column '" + key.referenced[i] + "' of table '" + key.table + "' does not exist");
+                if (type->typeID == Sql::SqlType::TypeID::ArrayID || type->typeID == Sql::SqlType::TypeID::LambdaID)
+                    throw semantic_sql_error("column '" + key.columns[i] + "' of a foreign key has a type that keys cannot have");
+                if (!Sql::equals(*type, *referencedType, Sql::SqlTypeEqualsMode::WithoutNullable))
+                    throw semantic_sql_error("column '" + key.columns[i] + "' of a foreign key has another type than column '" + key.referenced[i] + "' of table '" +
+                                             key.table + "' that it references");
+                if ((key.onDelete == "set null" || key.onUpdate == "set null") && !type->nullable)
+                    throw semantic_sql_error("column '" + key.columns[i] + "' is NOT NULL, so a foreign key cannot SET NULL");
+            }
+            if (key.name.empty()) {
+                // as PostgreSQL names them, made unique
+                std::string name = stmt->tableName;
+                for (auto & column : key.columns) name += "_" + column;
+                name += "_fkey";
+                key.name = name;
+                for (int n = 1; std::find(keyNames.begin(), keyNames.end(), key.name) != keyNames.end(); ++n) key.name = name + std::to_string(n);
+            }
+            if (std::find(keyNames.begin(), keyNames.end(), key.name) != keyNames.end())
+                throw semantic_sql_error("constraint \"" + key.name + "\" already exists");
+            keyNames.push_back(key.name);
+        }
+
         // Table already exists?
         // For each columnspec
         // // name already exists?
@@ -51,6 +107,19 @@ namespace semanticalAnalysis {
             createdTable.addColumn(columnSpec.name, toColumnType(columnSpec));
         }
         createdTable.setPrimaryKey(stmt->primaryKey);
+        for (auto & spec : stmt->foreignKeys) {
+            auto key = std::make_unique<ForeignKeys::ForeignKey>();
+            key->name = spec.name;
+            key->childName = stmt->tableName;
+            key->parentName = spec.table;
+            key->child = &createdTable;
+            key->parent = spec.table == stmt->tableName ? &createdTable : _context.db.getTables().at(spec.table).get();
+            for (auto & column : spec.columns) key->columns.push_back(createdTable.getCI(column)->index);
+            for (auto & column : spec.referenced) key->referenced.push_back(key->parent->getCI(column)->index);
+            key->onDelete = ForeignKeys::parseAction(spec.onDelete);
+            key->onUpdate = ForeignKeys::parseAction(spec.onUpdate);
+            ForeignKeys::add(_context.db, std::move(key));
+        }
 
         _context.joinedTree = nullptr;
     }

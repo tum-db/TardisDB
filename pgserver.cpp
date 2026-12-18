@@ -30,6 +30,7 @@
 #include <llvm/Support/TargetSelect.h>
 
 #include "foundations/Database.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "foundations/LegacyTypes.hpp"
 #include "foundations/Parallel.hpp"
 #include "foundations/Snapshot.hpp"
@@ -659,6 +660,7 @@ private:
         else if (auto * t = dynamic_cast<const QueryCompiler::TransactionError *>(&e)) state = t->sqlState;
         else if (dynamic_cast<const tardisParser::syntactical_error *>(&e)) state = "42601";
         else if (dynamic_cast<const semanticalAnalysis::not_null_violation *>(&e)) state = "23502";
+        else if (dynamic_cast<const ForeignKeys::Violation *>(&e)) state = "23503";
         else if (dynamic_cast<const semanticalAnalysis::semantic_sql_error *>(&e)) state = "42000";
         else if (dynamic_cast<const NotImplementedException *>(&e)) state = "0A000";
         queue(errorMessage("ERROR", state, e.what()));

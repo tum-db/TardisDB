@@ -15,6 +15,7 @@
 #include "codegen/CodeGen.hpp"
 #include "codegen/LLVMCompat.hpp"
 #include "foundations/exceptions.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "sql/SqlTuple.hpp"
 #include "utils/general.hpp"
 
@@ -123,6 +124,7 @@ void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql
         if (previous != nullptr && BranchIndex::key(*previous->values[index->column]) == key) continue;
         index->add(key, tid);
     }
+    if (!table._keyMaps.empty()) ForeignKeys::addVersion(table, tid, tuple);
 }
 
 static bool has_index(const Table & table, branch_id_t branch) {
@@ -186,6 +188,7 @@ tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & 
         ci_p_t ci = table.getCI(column);
         if (ci->converted() && ci->valid < tuple.values.size()) tuple.values[ci->valid] = Native::Sql::Value::castString("true", Sql::getBoolTy(false));
     }
+    if (!table._references.empty()) ForeignKeys::checkInsert(table, branch, tuple);
     const tid_t tid = append_tuple(table, branch, [&](size_t column, void * ptr) {
         if (column < tuple.values.size()) tuple.values[column]->store(ptr);
     });
@@ -493,6 +496,9 @@ void update_tuple(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table, Query
     if (is_marked_as_dangling_tid(tid) && branch == master_branch_id) {
         throw std::runtime_error("no such tuple in the given branch");
     }
+    // the version before the update, for the actions of foreign keys that reference the table
+    std::unique_ptr<Native::Sql::SqlTuple> old;
+    if (ForeignKeys::involved(table)) old = ForeignKeys::checkUpdate(table, branch, tid, tuple);
 
     if (branch == master_branch_id) {
         write_in_place(tid, tuple, table);
@@ -504,6 +510,7 @@ void update_tuple(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table, Query
         }
         prepend_version(tid, branch, tuple, table, predecessor);
     }
+    if (old) ForeignKeys::afterUpdate(table, branch, tid, *old, tuple, ctx);
 }
 
 void update_tuple_with_branchId(tid_t tid, branch_id_t branchId, Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
@@ -513,9 +520,12 @@ void update_tuple_with_branchId(tid_t tid, branch_id_t branchId, Native::Sql::Sq
 
 void delete_tuple(tid_t tid, Table & table, QueryContext & ctx) {
     branch_id_t branch = ctx.executionContext.branchId;
+    std::unique_ptr<Native::Sql::SqlTuple> old;
+    if (!table._referencedBy.empty()) old = ForeignKeys::checkDelete(table, branch, tid);
 
     table.removeRowForBranch(tid,branch);
     record_write(table, branch, tid, true);
+    if (old) ForeignKeys::afterDelete(table, branch, tid, *old, ctx);
 }
 
 void delete_tuple_with_branchId(tid_t tid, branch_id_t branchId, Table & table, QueryContext & ctx) {
@@ -820,6 +830,27 @@ std::unique_ptr<Native::Sql::SqlTuple> load_version(tid_t tid, Table & table, co
         return get_current_master(tid, table);
     }
     return load_tuple_data(table, get_tuple_ptr(static_cast<const VersionedTupleStorage *>(element)));
+}
+
+std::unique_ptr<Native::Sql::SqlTuple> load_visible(tid_t tid, Table & table, const BranchReader & reader) {
+    if (tid >= table._version_mgmt_column.size() || !table.getMembership().contains(tid, reader.branch)) return nullptr;
+    const VersionEntry * entry = table._version_mgmt_column[tid].get();
+    if (entry == nullptr) return nullptr;
+    const void * element = reader.visible(entry);
+    return element == nullptr ? nullptr : load_version(tid, table, element);
+}
+
+std::string describe_key(const Table & table, const std::vector<size_t> & columns, const Native::Sql::SqlTuple & tuple) {
+    std::string names, values;
+    for (size_t i = 0; i < columns.size(); ++i) {
+        if (i > 0) {
+            names += ", ";
+            values += ", ";
+        }
+        names += table.getCI(columns[i])->columnName;
+        values += Native::Sql::toString(*tuple.values.at(columns[i]));
+    }
+    return "(" + names + ")=(" + values + ")";
 }
 
 std::unique_ptr<Native::Sql::SqlTuple> load_tuple_data(const Table & table, const void * data) {
@@ -1228,6 +1259,17 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
             break;
         }
     }
+    // the foreign keys after the merge: conflicts, or the writes of their actions
+    ForeignKeys::MergeCheck foreignKeys;
+    if (result.conflicts.empty() && !db._foreignKeys.empty()) {
+        std::unordered_map<Table *, std::unordered_map<tid_t, const Native::Sql::SqlTuple *>> changes;
+        for (auto & action : actions) {
+            if (action.kind == Kind::Delete) changes[action.table][action.tid] = nullptr;
+            else if (action.tuple) changes[action.table][action.tid] = action.tuple.get();
+        }
+        foreignKeys = ForeignKeys::checkMerge(db, dst, changes);
+        result.conflicts.insert(result.conflicts.end(), foreignKeys.conflicts.begin(), foreignKeys.conflicts.end());
+    }
     if (!result.conflicts.empty()) {
         return result;
     }
@@ -1256,6 +1298,17 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
         if (action.merged) {
             bases[&table][action.tid] = tuple_bytes(*action.merged);
         }
+    }
+    // the actions of foreign keys, on tuples the merge did not write
+    for (auto & cascade : foreignKeys.cascades) {
+        Table & table = *cascade.table;
+        if (cascade.tuple) {
+            write_version(cascade.tid, dst, *cascade.tuple, table, cascade.predecessor);
+        } else {
+            table.getMembership().set(cascade.tid, dst, false);
+            record_write(table, dst, cascade.tid, true);
+        }
+        result.cascaded += 1;
     }
     for (auto & [table, column] : addedColumns) {
         table->addToSchema(dst, column);

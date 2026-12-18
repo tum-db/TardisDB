@@ -48,6 +48,7 @@
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "semanticAnalyser/Lambda.hpp"
+#include "foundations/ForeignKeys.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
 #include "sql/SqlCasts.hpp"
@@ -162,6 +163,17 @@ namespace QueryCompiler {
             }
             _sharedCatalog = std::shared_lock<SharedLatch>(db._catalogLatch);
             if (transaction != nullptr) confine(statement, *transaction, db);
+            {
+                // a write of a table with foreign keys reads and writes the tables they connect: alone, as the statements that change the catalog
+                const std::string * name = insertInto != nullptr ? &insertInto->name : branchWrite != nullptr ? &branchWrite->name
+                                         : written.empty() ? nullptr : &written.front();
+                Table * table = name != nullptr ? db.getTable(*name) : nullptr;
+                if (table != nullptr && ForeignKeys::involved(*table)) {
+                    _sharedCatalog.unlock();
+                    _exclusiveCatalog = std::unique_lock<SharedLatch>(db._catalogLatch);
+                    return;
+                }
+            }
 
             Branch * writtenBranch = nullptr;
             if (insertInto != nullptr) {

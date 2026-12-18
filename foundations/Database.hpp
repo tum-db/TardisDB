@@ -222,6 +222,7 @@ void genScanLoopRefresh(llvm::Value * position);
 class Database;
 struct VersionEntry;
 struct InPlaceWrites;
+namespace ForeignKeys { struct ForeignKey; struct KeyMap; }
 
 /// Grace periods for the in-place writes of main (see InPlaceWrites in version_management.hpp): a
 /// statement that may read the tuples of a table in place enters its epochs once it holds its
@@ -417,6 +418,11 @@ public:
 
     std::vector<std::shared_ptr<BranchIndex>> _indexes;
 
+    /// the foreign keys of the table, and those of tables that reference it (ForeignKeys.hpp)
+    std::vector<ForeignKeys::ForeignKey *> _references, _referencedBy;
+    /// for the foreign keys: the tuples by the keys of the columns they use, built on first use
+    std::vector<std::unique_ptr<ForeignKeys::KeyMap>> _keyMaps;
+
 private:
     friend class Snapshot;
 
@@ -530,6 +536,7 @@ private:
 class Database {
 public:
     Database();
+    ~Database();
 
     Table & createTable(const std::string & name);
 
@@ -622,6 +629,9 @@ public:
     /// which is the base of the next merge of the pair
     std::map<std::pair<branch_id_t, branch_id_t>,
              std::unordered_map<const Table *, std::unordered_map<tid_t, std::vector<uint8_t>>>> _mergeBases;
+
+    /// the foreign keys between the tables (ForeignKeys.hpp)
+    std::vector<std::unique_ptr<ForeignKeys::ForeignKey>> _foreignKeys;
 
     /// held exclusive by the statements that change tables or branches (CREATE, DROP, MERGE, COPY),
     /// shared by all others, which then latch the tables they access

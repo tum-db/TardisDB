@@ -1429,3 +1429,40 @@ the option, 9.8 ms with a pool larger than the data, 11.5 ms with 64 MiB (20 577
 6 105 writes over the script); a selective scan of the last 5 % 5.4 / 10.5 / 53 ms. The resident size
 stays near 12 GB with the 64 MiB pool: the in-place values are the smaller part, against about 150
 bytes per tuple of version entries and bookkeeping that stay in memory.
+
+# Foreign keys
+
+`REFERENCES` after a column and `[CONSTRAINT name] FOREIGN KEY (columns) REFERENCES table [(columns)] [ON DELETE action]
+[ON UPDATE action]` in `CREATE TABLE` (`foundations/ForeignKeys.*`). The analysis fills in the referenced primary key,
+requires equal types (without nullability), nullable columns for `SET NULL`, and names keys as PostgreSQL does
+(`orders_o_c_id_fkey`). `ForeignKey` lives in `Database::_foreignKeys`; tables list theirs (`_references`) and those
+that reference them (`_referencedBy`).
+* **Lookups**: a `KeyMap` per table and column list holds, by the key bytes of `BranchIndex::key` (concatenated, empty
+  for NULL), the tids of every version ever written with the key. It is built from all chains at its first use and
+  fed by `index_tuple`, which every write of a version passes (insert, in-place write, prepended version, merge).
+  Stale entries cost a check: a candidate counts if the branch contains it, `BranchReader` finds the version it sees,
+  and that version has the key.
+* **Rows**: `insert_tuple` checks the references (`checkInsert`); `update_tuple` loads the version the branch saw,
+  checks changed references and restricted keys before the write and runs the actions after it; `delete_tuple` the
+  same. A key stays if another row of the parent still has it (primary keys are not enforced). The actions are
+  writes of a queue that the outermost call runs, each after checking that the row still holds the removed key, so a
+  chain of 10 000 rows that reference each other is deleted without recursion.
+* **Batches**: `InsertBatch` checks the rows of `VALUES`, of `INSERT ... SELECT` (after the query, which buffers its
+  rows) and of each piece of `COPY` before the first insert, with the keys of the batch itself for a table that
+  references itself; the inserts then skip the check. Before, a violation in the middle left the rows before it.
+* **Merges**: `checkMerge` takes the planned actions of `merge_branch` (new tuples, deletes) and the target's tables
+  of foreign keys before and after them; it repeats until nothing changes: a referencing row without its key is a
+  conflict if the merge writes it, otherwise the action of the key that the merge deleted or changed applies
+  (`RESTRICT`/`NO ACTION`: a conflict; `CASCADE`, `SET NULL`: the row changes in the state, which may break further
+  keys). The resulting deletes and writes of tuples the merge does not write follow its actions (`MergeResult::cascaded`).
+* **Latches**: a statement that writes a table with foreign keys trades the shared catalog latch for the exclusive
+  one, since it reads and writes the tables they connect. `ALTER TABLE` refuses to drop or convert their columns.
+  Snapshots (format 2, which still reads 1) store the keys after the merge bases. `pgserver` maps
+  `ForeignKeys::Violation` to SQLSTATE 23503.
+
+Checks: `test/foreign_key_test.cpp` (11 tests: declarations, references, delete and update actions, references within a
+table, `COPY`, branches, merges, transactions, snapshots, columns); the suite passes without (290) and with
+`BUFFER_MANAGEMENT` (302). Cost (36 threads, 100 000 parents): inserting 1 M rows into a table with a foreign key took
+1.34 s against 1.55 s without one (a batch checks each key once); updating 100 000 of them 57 against 11 ms (the old
+version is loaded per row); deleting 1 000 parents with 10 000 cascaded rows 15 ms, plus 0.56 s once for the key map
+of the 1.1 M versions of the child.

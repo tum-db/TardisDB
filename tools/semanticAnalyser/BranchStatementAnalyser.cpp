@@ -2,6 +2,7 @@
 
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 
+#include "foundations/ForeignKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "sqlParser/SQLParser.hpp"
 
@@ -133,8 +134,9 @@ namespace semanticalAnalysis {
         std::cout << "Merged " << stmt->branchName << " into " << stmt->targetBranchName << ": " << result.updated << " updated, "
                   << result.inserted << " inserted, " << result.deleted << " deleted";
         if (result.resolved > 0) std::cout << ", " << result.resolved << " conflicts kept the " << stmt->onConflict;
+        if (result.cascaded > 0) std::cout << ", " << result.cascaded << " by foreign keys";
         std::cout << "\n";
-        _context.changedTuples = result.updated + result.inserted + result.deleted;
+        _context.changedTuples = result.updated + result.inserted + result.deleted + result.cascaded;
         if (result.resolved > 0) {
             _context.notice = std::to_string(result.resolved) + " conflict" + (result.resolved > 1 ? "s" : "") + " kept the " + stmt->onConflict;
         }
@@ -175,6 +177,8 @@ namespace semanticalAnalysis {
         if (stmt->alterType) {
             ci_p_t old = table->findColumn(column.name, branch);
             if (old == nullptr) throw semantic_sql_error("column '" + column.name + "' does not exist in branch '" + stmt->relation.version + "'");
+            if (auto key = ForeignKeys::keyOfColumn(*table, old->index))
+                throw semantic_sql_error("column '" + column.name + "' is used by foreign key constraint \"" + *key + "\"; its type cannot change");
             if (!isColumnType(column.type)) throw semantic_sql_error("type '" + column.type + "' does not exist");
             if (column.type == "longinteger" || column.type == "char")
                 throw semantic_sql_error("columns cannot be converted to type " + column.type + " yet");
@@ -209,8 +213,11 @@ namespace semanticalAnalysis {
                 }
             }
         } else {
-            if (table->findColumn(column.name, branch) == nullptr)
+            ci_p_t dropped = table->findColumn(column.name, branch);
+            if (dropped == nullptr)
                 throw semantic_sql_error("column '" + column.name + "' does not exist in branch '" + stmt->relation.version + "'");
+            if (auto key = ForeignKeys::keyOfColumn(*table, dropped->index))
+                throw semantic_sql_error("column '" + column.name + "' is used by foreign key constraint \"" + *key + "\" and cannot be dropped");
             if (table->getSchema(branch).size() == 1) throw semantic_sql_error("the last column of a table cannot be dropped");
         }
     }
