@@ -9,7 +9,7 @@ namespace Physical {
 
 class TableScan;
 
-/// The index nested loop join: for each tuple of the probe side (left), the key of one join pair looks
+/// The index nested loop join: for each tuple of the probe side (left), the keys of the join pairs on the index's columns look
 /// up the tuples of the indexed side (right: a scan of a table, also below selections) in a BranchIndex
 /// (an adaptive radix tree), and the scan produces those that are visible in its branch. Since the index
 /// holds candidates, every pair of the join is compared on them, as in the hash join.
@@ -20,7 +20,7 @@ public:
 
     IndexJoin(const logical_operator_t & logicalOperator,
               std::unique_ptr<Operator> probe, std::unique_ptr<Operator> indexed,
-              const BranchIndex & index, join_pair_vec_t pairs, size_t keyPair, QueryContext & queryContext);
+              const BranchIndex & index, join_pair_vec_t pairs, std::vector<size_t> keyPairs, QueryContext & queryContext);
 
     ~IndexJoin() override;
 
@@ -34,8 +34,8 @@ public:
     /// The state of the lookups at run time
     struct State : public ExecutionResource {
         const BranchIndex * index;
-        Sql::SqlType type;            // of the key, not nullable
-        std::vector<uint8_t> buffer;  // the key, stored by the generated code
+        std::vector<Sql::SqlType> types;           // of the values of the key, not nullable
+        std::vector<std::vector<uint8_t>> buffers; // the values, stored by the generated code
         std::vector<tid_t> tids;      // of the last lookup, a copy: writes of the statement add to the index
     };
 
@@ -45,7 +45,7 @@ private:
 
     const BranchIndex & _index;
     join_pair_vec_t _pairs;
-    size_t _keyPair; // the pair whose indexed expression is the indexed column
+    std::vector<size_t> _keyPairs; // per column of the index the pair whose indexed expression is that column
     TableScan * _scan;
     State * _state = nullptr;
 

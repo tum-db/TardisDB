@@ -1441,10 +1441,11 @@ that reference them (`_referencedBy`).
   for NULL), the tids of every version ever written with the key. It is built from all chains at its first use and
   fed by `index_tuple`, which every write of a version passes (insert, in-place write, prepended version, merge).
   Stale entries cost a check: a candidate counts if the branch contains it, `BranchReader` finds the version it sees,
-  and that version has the key.
+  and that version has the key. If the branch has an index on the columns, such as that of a primary key, its
+  candidates replace those of the key map.
 * **Rows**: `insert_tuple` checks the references (`checkInsert`); `update_tuple` loads the version the branch saw,
   checks changed references and restricted keys before the write and runs the actions after it; `delete_tuple` the
-  same. A key stays if another row of the parent still has it (primary keys are not enforced). The actions are
+  same. A key stays if another row of the parent still has it (referenced columns other than a primary key may repeat). The actions are
   writes of a queue that the outermost call runs, each after checking that the row still holds the removed key, so a
   chain of 10 000 rows that reference each other is deleted without recursion.
 * **Batches**: `InsertBatch` checks the rows of `VALUES`, of `INSERT ... SELECT` (after the query, which buffers its
@@ -1466,3 +1467,31 @@ table, `COPY`, branches, merges, transactions, snapshots, columns); the suite pa
 1.34 s against 1.55 s without one (a batch checks each key once); updating 100 000 of them 57 against 11 ms (the old
 version is loaded per row); deleting 1 000 parents with 10 000 cascaded rows 15 ms, plus 0.56 s once for the key map
 of the 1.1 M versions of the child.
+
+# Primary keys
+
+`PRIMARY KEY` creates a `BranchIndex` on the key in every branch (`foundations/PrimaryKeys.*`), named after the
+constraint (`t_pkey`); forks inherit it as any index (`Table::createBranch`), and the key's columns become `NOT NULL`
+(also for `PRIMARY KEY (a, b)`, which the parser had left nullable). `BranchIndex` now covers several columns: its key
+is the concatenation of `BranchIndex::key` of the columns (prefix-free, so it stays unique and ordered), empty if one is
+NULL. `CREATE INDEX ON t (a, b)` builds one; a scan probes the index of the most columns whose columns all equal
+constants, and an index join takes the index of the most columns that its equalities cover (ties: the first pair).
+* **Rows**: `insert_tuple` and `update_tuple` look the key up in the branch's index (`PrimaryKeys::check`); a candidate
+  other than the written tuple counts if the branch sees a version with the key, so an update that keeps its key
+  costs one lookup and no load. Writers of a branch already exclude each other (branch or table latch), so the check
+  and the write need no further latch. `InsertBatch` checks the keys of the batch among each other and against the
+  index first (`checkBatch`).
+* **Merges**: after the foreign keys, `checkMerge` takes the merge's writes and the cascades of foreign keys: a written
+  tuple conflicts with another written one of the same key, or with a tuple of the target that the merge does not
+  write and whose version the target sees has the key. Policies do not resolve these.
+* **Foreign keys** look parents up in the primary key's index instead of building a `KeyMap` of all versions.
+* Snapshots (format 2) store the name of the key and the columns of each index; format 1 gets the indexes of its
+  primary keys on loading (`PrimaryKeys::complete`). `ALTER TABLE` refuses to drop or convert the key's columns.
+  `pgserver` maps `PrimaryKeys::Violation` to SQLSTATE 23505.
+
+Checks: `test/primary_key_test.cpp` (11 tests: declarations, inserts, `COPY`, updates, branches, merges, transactions,
+plans with keys of one and two columns, foreign keys, snapshots, columns); the suite passes without (301) and with
+`BUFFER_MANAGEMENT` (313). Cost (1 M rows, medians of three runs on a loaded machine): `INSERT ... SELECT` 1.71 against
+1.54 s without a key, `COPY` 1.19 against 0.54 s (`CREATE INDEX` on the loaded table takes 0.86 s, so maintaining the
+index while loading is cheaper than building it afterwards); a point query executes in 0.12 instead of 0.6 ms; updating
+another column of 100 000 rows takes 55 against 23 ms, updating their key 61 against 13 ms.

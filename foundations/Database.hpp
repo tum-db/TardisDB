@@ -16,7 +16,7 @@
 
 class Key; // of third_party/ART
 namespace ART_unsynchronized { class Tree; }
-namespace Native { namespace Sql { class Value; } }
+namespace Native { namespace Sql { class Value; class SqlTuple; } }
 
 #include "sql/SqlType.hpp"
 #include "Vector.hpp"
@@ -243,16 +243,16 @@ private:
     std::atomic<size_t> _active[2] = {{0}, {0}};
 };
 
-/// An index on one column of a table, local to one branch: CREATE INDEX ON t (c) VERSION b. An
-/// adaptive radix tree (third_party/ART) maps the key of each value (BranchIndex::key) to its
-/// posting, the tuples with that value. It covers the tuples of the branch and is maintained by the
+/// An index on columns of a table, local to one branch: CREATE INDEX ON t (c, ...) VERSION b, and the
+/// primary key in every branch. An adaptive radix tree (third_party/ART) maps the key of the values
+/// (BranchIndex::key, one after the other) to its posting, the tuples with those values. It covers the tuples of the branch and is maintained by the
 /// writes of the branch only, since writes in other branches are not visible in it. Entries are
 /// candidates: readers still test visibility and the predicate, so entries of overwritten or deleted
-/// versions may remain. NULL is not indexed.
+/// versions may remain. A key with NULL is not indexed.
 /// A fork inherits it: lookups also probe the parent's (sources), its own tree gets only the tuples the fork inserts or rekeys
 class BranchIndex {
 public:
-    BranchIndex(std::string name, size_t column, branch_id_t branch);
+    BranchIndex(std::string name, std::vector<size_t> columns, branch_id_t branch);
 
     /// The index of \p branch, forked from \p parent, that inherits the index of the parent
     BranchIndex(std::shared_ptr<const BranchIndex> parent, branch_id_t branch);
@@ -262,6 +262,12 @@ public:
     /// The key of a value: its bytes, order-preserving for numbers and prefix-free (strings end in a
     /// terminator); empty for NULL
     static std::string key(const Native::Sql::Value & value);
+
+    /// \returns The key of the tuple's values of the columns, one after the other; empty if one of them is NULL
+    static std::string key(const Native::Sql::SqlTuple & tuple, const std::vector<size_t> & columns);
+
+    /// \returns The key of the tuple in the index's columns
+    std::string key(const Native::Sql::SqlTuple & tuple) const { return key(tuple, columns); }
 
     /// Adds the tuple under the key, unless it is there already; also beside readers of other branches
     void add(const std::string & key, tid_t tid);
@@ -279,7 +285,7 @@ public:
     const std::vector<std::shared_ptr<const BranchIndex>> & sources() const { return _sources; }
 
     const std::string name;
-    const size_t column;
+    const std::vector<size_t> columns;
     const branch_id_t branch;
 
 private:
@@ -339,9 +345,17 @@ public:
     /// \returns The names of the columns of the branch, in the order of getSchema()
     std::vector<std::string> getColumnNames(branch_id_t branch) const;
 
-    /// The columns of PRIMARY KEY, in their order; only recorded (for catalogs), not enforced
+    /// The columns of PRIMARY KEY, in their order; the primary key (PrimaryKeys) keeps their values unique per branch with an index in each branch
     const std::vector<std::string> & getPrimaryKey() const { return _primaryKey; }
-    void setPrimaryKey(std::vector<std::string> columns) { _primaryKey = std::move(columns); }
+
+    /// Records the primary key, of columns of CREATE TABLE, and the name of its constraint and indexes
+    void setPrimaryKey(std::vector<std::string> columns, std::string name);
+
+    /// \returns The positions of the columns of the primary key
+    const std::vector<size_t> & primaryKeyColumns() const { return _primaryKeyColumns; }
+
+    /// \returns The name of the primary key, as of its constraint and indexes (t_pkey)
+    const std::string & primaryKeyName() const { return _primaryKeyName; }
 
     /// \returns The column of the branch with the name, or nullptr
     ci_p_t findColumn(const std::string & columnName, branch_id_t branch) const;
@@ -414,7 +428,10 @@ public:
     size_t size() const { return _published.load(std::memory_order_acquire); }
 
     /// \returns The index of the branch on the column, or nullptr
-    BranchIndex * getIndex(size_t column, branch_id_t branch) const;
+    BranchIndex * getIndex(size_t column, branch_id_t branch) const { return getIndex(std::vector<size_t>{column}, branch); }
+
+    /// \returns The index of the branch on exactly these columns, or nullptr
+    BranchIndex * getIndex(const std::vector<size_t> & columns, branch_id_t branch) const;
 
     std::vector<std::shared_ptr<BranchIndex>> _indexes;
 
@@ -429,6 +446,8 @@ private:
     Database & _db;
 
     std::vector<std::string> _primaryKey;
+    std::vector<size_t> _primaryKeyColumns;
+    std::string _primaryKeyName;
     std::unordered_map<std::string, size_t> _columnsByName; // name -> column index, for the columns of CREATE TABLE
     std::vector<size_t> _baseSchema; // the columns of CREATE TABLE
     std::unordered_map<branch_id_t, std::vector<size_t>> _schemas; // per branch that differs from _baseSchema

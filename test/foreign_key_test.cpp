@@ -140,10 +140,8 @@ namespace {
         exec("DELETE FROM p WHERE id = 2;");
         EXPECT_EQ(query("SELECT count(*) FROM grand;"), (rows_t{"(0)"}));
         EXPECT_EQ(query("SELECT id, pid FROM nulled;"), (rows_t{"(20, NULL)", "(21, NULL)"}));
-        // the primary key is not enforced: another row with the key keeps the references
-        exec("INSERT INTO p VALUES (3, 'again');");
-        exec("DELETE FROM p WHERE name = 'three';");
-        EXPECT_EQ(query("SELECT count(*) FROM kept;"), (rows_t{"(1)"}));
+        // the primary key keeps a second row from taking the key
+        EXPECT_EQ(error("INSERT INTO p VALUES (3, 'again');"), "duplicate key value violates unique constraint \"p_pkey\": key (id)=(3) already exists");
     }
 
     TEST_F(ForeignKeyTest, UpdateActions) {

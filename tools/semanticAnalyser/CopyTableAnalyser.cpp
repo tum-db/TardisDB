@@ -178,7 +178,7 @@ namespace semanticalAnalysis {
                     {
                         // a piece at a time: its rows may reference each other and those before
                         std::optional<ForeignKeys::InsertBatch> batch;
-                        if (!table._references.empty()) {
+                        if (ForeignKeys::checksInserts(table)) {
                             std::vector<const Native::Sql::SqlTuple *> rows;
                             for (auto & tuple : piece.tuples) rows.push_back(&*tuple);
                             batch.emplace(table, branch, rows);

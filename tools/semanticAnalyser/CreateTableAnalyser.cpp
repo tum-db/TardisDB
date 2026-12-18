@@ -5,6 +5,7 @@
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "semanticAnalyser/Lambda.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/PrimaryKeys.hpp"
 
 #include <map>
 #include <optional>
@@ -29,14 +30,36 @@ namespace semanticalAnalysis {
                 throw semantic_sql_error("type '" + column.type + "' does not exist");
         }
 
+        // the names of constraints and indexes, which the keys take
+        std::vector<std::string> keyNames;
+        for (auto & key : db._foreignKeys) keyNames.push_back(key->name);
+        for (auto & [name, table] : db.getTables()) {
+            for (auto & index : table->_indexes) keyNames.push_back(index->name);
+        }
+
+        // the primary key: its columns are NOT NULL, and it is named as its index
         for (auto &key : stmt->primaryKey) {
-            if (std::find(definedColumnNames.begin(), definedColumnNames.end(), key) == definedColumnNames.end())
-                throw semantic_sql_error("primary key column '" + key + "' does not exist");
+            auto spec = std::find_if(stmt->columns.begin(), stmt->columns.end(), [&](const ColumnSpec & column) { return column.name == key; });
+            if (spec == stmt->columns.end()) throw semantic_sql_error("primary key column '" + key + "' does not exist");
+            if (std::count(stmt->primaryKey.begin(), stmt->primaryKey.end(), key) > 1)
+                throw semantic_sql_error("column '" + key + "' appears twice in the primary key");
+            const Sql::SqlType type = toColumnType(*spec);
+            if (type.typeID == Sql::SqlType::TypeID::ArrayID || type.typeID == Sql::SqlType::TypeID::LambdaID)
+                throw semantic_sql_error("column '" + key + "' of the primary key has a type that keys cannot have");
+            spec->nullable = false;
+        }
+        if (!stmt->primaryKey.empty()) {
+            if (stmt->primaryKeyName.empty()) {
+                stmt->primaryKeyName = stmt->tableName + "_pkey";
+                for (int n = 1; std::find(keyNames.begin(), keyNames.end(), stmt->primaryKeyName) != keyNames.end(); ++n)
+                    stmt->primaryKeyName = stmt->tableName + "_pkey" + std::to_string(n);
+            }
+            if (std::find(keyNames.begin(), keyNames.end(), stmt->primaryKeyName) != keyNames.end())
+                throw semantic_sql_error("constraint \"" + stmt->primaryKeyName + "\" already exists");
+            keyNames.push_back(stmt->primaryKeyName);
         }
 
         // foreign keys: the referenced table (or this one) and the columns, of the same types; names and referenced columns are filled in
-        std::vector<std::string> keyNames;
-        for (auto & key : db._foreignKeys) keyNames.push_back(key->name);
         auto typeOf = [&](const std::string & column) -> std::optional<Sql::SqlType> {
             for (auto & spec : stmt->columns) if (spec.name == column) return toColumnType(spec);
             return std::nullopt;
@@ -106,7 +129,10 @@ namespace semanticalAnalysis {
             // a column without NOT NULL (or PRIMARY KEY) takes NULL values
             createdTable.addColumn(columnSpec.name, toColumnType(columnSpec));
         }
-        createdTable.setPrimaryKey(stmt->primaryKey);
+        if (!stmt->primaryKey.empty()) {
+            createdTable.setPrimaryKey(stmt->primaryKey, stmt->primaryKeyName);
+            PrimaryKeys::create(createdTable);
+        }
         for (auto & spec : stmt->foreignKeys) {
             auto key = std::make_unique<ForeignKeys::ForeignKey>();
             key->name = spec.name;

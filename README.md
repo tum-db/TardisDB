@@ -271,10 +271,11 @@ sides read one table each, also over expressions (`a.x + 1 = b.y`), as a key of 
 (`test/dialect_test.cpp`). `SET enable_hashjoin = off` (in `pgserver` for the session, as in
 PostgreSQL, and in the `sql` shell) joins by sorting both sides and merging them instead, if the keys
 of each pair have one type with an order; `EXPLAIN` shows a `Merge Join` (`test/merge_join_test.cpp`).
-`CREATE INDEX ON t (c) [VERSION b]` builds an index of the branch, an adaptive radix tree
-(`third_party/ART`) from the values of the column to their tuples, which `WHERE c = constant` and joins
-use: a join whose side scans a table with an index on the column of one of its equalities, in the
-branch it reads, looks up each tuple of the other side in the index (`Index Join` in `EXPLAIN`), unless
+`CREATE INDEX ON t (c, ...) [VERSION b]` builds an index of the branch, an adaptive radix tree
+(`third_party/ART`) from the values of the columns to their tuples, which equalities with constants on all
+its columns (`WHERE c = 1 AND d = 'x'`) and joins use: a join whose side scans a table with an index on
+columns of its equalities, in the branch it reads, looks up each tuple of the other side in the index
+(`Index Join` in `EXPLAIN`; of several, the index of the most columns), unless
 the other side scans more than 1/32 of its tuples; `SET enable_indexjoin = off` turns it off
 (`test/index_join_test.cpp`). A fork inherits the indexes of its parent: its index probes the parent's and holds in a tree of its
 own only the tuples that it inserts or whose key it changes; `CREATE INDEX` in the fork replaces it by
@@ -308,6 +309,25 @@ as the database `tardisdb`. The `Dockerfile` at the top builds `pgserver` with L
 (`docker build -t tardisdb .`, `docker run --rm -p 127.0.0.1:5432:5432 tardisdb`); it has no
 authentication.
 
+## Primary keys
+
+`PRIMARY KEY` after a column or as `[CONSTRAINT name] PRIMARY KEY ( ... )` creates an index on the key in
+every branch, named after the constraint (`t_pkey` by default), which forks inherit; the columns of the key are
+`NOT NULL` (`test/primary_key_test.cpp`). The index keeps the keys of the rows a branch sees unique and serves
+queries and joins as any [index](#branch-aware-sql), also the checks of foreign keys that reference the key:
+
+* **Branches.** An `INSERT`, or an `UPDATE` that changes the key, fails if another row of its branch holds the key
+  (`duplicate key value violates unique constraint "t_pkey": key (id)=(4) already exists in branch b17`); two
+  branches may give their own rows the same key. The rows of one `INSERT` (and of each piece of a `COPY`) are
+  checked together, so a duplicate inserts none of them; an `UPDATE` checks each row as it writes it, as
+  PostgreSQL does, so `UPDATE t SET id = id + 1` fails if the next key is taken.
+* **Merges.** A row that the merge writes, inserted or with a changed key, may not take the key of another row of
+  the target after the merge: such a merge is a conflict, and nothing is merged, whatever its policy. The commit
+  of a transaction that inserted a key another transaction committed first fails in the same way.
+* The columns of the key cannot be dropped or change their type. Snapshots keep the indexes; those of an earlier
+  format get them on loading. `pgserver` reports duplicate keys with SQLSTATE 23505. Loading a million rows
+  into a table with a primary key takes about 0.6 s longer, which is less than building the index afterwards.
+
 ## Foreign keys
 
 `CREATE TABLE` declares foreign keys, with `REFERENCES` after a column or as `FOREIGN KEY ( ... ) REFERENCES`
@@ -334,9 +354,8 @@ CREATE TABLE notes (n_c_id integer, CONSTRAINT notes_customer FOREIGN KEY (n_c_i
   key missing afterwards is a conflict, and so is a key the merge removes under `RESTRICT` or `NO ACTION`; then
   nothing is merged. Under `CASCADE` and `SET NULL`, the target's rows take the action ("..., 2 by foreign keys"). The
   commit of a transaction fails in the same way.
-* Primary keys are still not enforced: a key that two rows hold stays referenced while one of them is left. Writes of
-  tables with foreign keys run one at a time; snapshots keep the foreign keys, and `pgserver` reports violations with
-  SQLSTATE 23503.
+* Writes of tables with foreign keys run one at a time; references to a primary key are looked up in its index.
+  Snapshots keep the foreign keys, and `pgserver` reports violations with SQLSTATE 23503.
 
 ## Lambda functions
 

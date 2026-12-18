@@ -14,9 +14,27 @@ namespace semanticalAnalysis {
         return it->second;
     }
 
+    static bool inPrimaryKey(const Table &table, size_t column) {
+        const auto &key = table.primaryKeyColumns();
+        return std::find(key.begin(), key.end(), column) != key.end();
+    }
+
     //
-    // CREATE INDEX [ name ] ON t ( c ) [ VERSION b ]
+    // CREATE INDEX [ name ] ON t ( c, ... ) [ VERSION b ]
     //
+
+    /// \returns The positions of the index's columns in the branch; throws if one does not exist or repeats
+    static std::vector<size_t> indexColumns(Table & table, const CreateIndexStatement & stmt, branch_id_t branch) {
+        std::vector<size_t> columns;
+        for (auto & column : stmt.columns) {
+            ci_p_t ci = table.findColumn(column.name, branch);
+            if (ci == nullptr) throw semantic_sql_error("column '" + column.name + "' does not exist");
+            if (std::find(columns.begin(), columns.end(), ci->index) != columns.end())
+                throw semantic_sql_error("column '" + column.name + "' appears twice in the index");
+            columns.push_back(ci->index);
+        }
+        return columns;
+    }
 
     void CreateIndexAnalyser::verify() {
         Database &db = _context.db;
@@ -26,13 +44,14 @@ namespace semanticalAnalysis {
         Table *table = db.getTable(stmt->relation.name);
         if (table == nullptr) throw semantic_sql_error("table '" + stmt->relation.name + "' does not exist");
         branch_id_t branch = lookupBranch(db, stmt->relation.version);
-        if (stmt->columns.size() != 1) throw semantic_sql_error("indexes on several columns are not supported yet");
-        const std::string &column = stmt->columns.front().name;
-        ci_p_t ci = table->findColumn(column, branch);
-        if (ci == nullptr) throw semantic_sql_error("column '" + column + "' does not exist");
-        const BranchIndex *existing = table->getIndex(ci->index, branch);
-        if (existing != nullptr && !existing->inherited())
-            throw semantic_sql_error("branch '" + stmt->relation.version + "' already has an index on " + stmt->relation.name + " (" + column + ")");
+        if (stmt->columns.empty()) throw semantic_sql_error("an index needs columns");
+        const std::vector<size_t> columns = indexColumns(*table, *stmt, branch);
+        const BranchIndex *existing = table->getIndex(columns, branch);
+        if (existing != nullptr && !existing->inherited()) {
+            std::string names;
+            for (auto &column : stmt->columns) names += (names.empty() ? "" : ", ") + column.name;
+            throw semantic_sql_error("branch '" + stmt->relation.version + "' already has an index on " + stmt->relation.name + " (" + names + ")");
+        }
         for (auto &index : table->_indexes) {
             if (!stmt->indexName.empty() && index->name == stmt->indexName)
                 throw semantic_sql_error("index '" + stmt->indexName + "' already exists");
@@ -44,17 +63,20 @@ namespace semanticalAnalysis {
         CreateIndexStatement *stmt = _context.parserResult.createIndexStmt;
         Table *table = db.getTable(stmt->relation.name);
         branch_id_t branch = lookupBranch(db, stmt->relation.version);
-        const std::string &column = stmt->columns.front().name;
-        const size_t position = table->findColumn(column, branch)->index;
+        const std::vector<size_t> columns = indexColumns(*table, *stmt, branch);
 
         std::string name = stmt->indexName;
-        if (name.empty()) name = stmt->relation.name + "_" + column + "_" + db._branches.at(branch)->name;
+        if (name.empty()) {
+            name = stmt->relation.name;
+            for (auto &column : stmt->columns) name += "_" + column.name;
+            name += "_" + db._branches.at(branch)->name;
+        }
         // one of the branch's own replaces an inherited index, so that lookups probe one tree again
-        auto index = std::make_shared<BranchIndex>(name, position, branch);
+        auto index = std::make_shared<BranchIndex>(name, columns, branch);
         build_index(*table, *index); // first, since it may fail
         auto &indexes = table->_indexes;
         indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](auto &other) {
-            return other->column == position && other->branch == branch;
+            return other->columns == columns && other->branch == branch;
         }), indexes.end());
         indexes.push_back(index);
 
@@ -179,6 +201,8 @@ namespace semanticalAnalysis {
             if (old == nullptr) throw semantic_sql_error("column '" + column.name + "' does not exist in branch '" + stmt->relation.version + "'");
             if (auto key = ForeignKeys::keyOfColumn(*table, old->index))
                 throw semantic_sql_error("column '" + column.name + "' is used by foreign key constraint \"" + *key + "\"; its type cannot change");
+            if (inPrimaryKey(*table, old->index))
+                throw semantic_sql_error("column '" + column.name + "' is part of the primary key \"" + table->primaryKeyName() + "\"; its type cannot change");
             if (!isColumnType(column.type)) throw semantic_sql_error("type '" + column.type + "' does not exist");
             if (column.type == "longinteger" || column.type == "char")
                 throw semantic_sql_error("columns cannot be converted to type " + column.type + " yet");
@@ -218,6 +242,8 @@ namespace semanticalAnalysis {
                 throw semantic_sql_error("column '" + column.name + "' does not exist in branch '" + stmt->relation.version + "'");
             if (auto key = ForeignKeys::keyOfColumn(*table, dropped->index))
                 throw semantic_sql_error("column '" + column.name + "' is used by foreign key constraint \"" + *key + "\" and cannot be dropped");
+            if (inPrimaryKey(*table, dropped->index))
+                throw semantic_sql_error("column '" + column.name + "' is part of the primary key \"" + table->primaryKeyName() + "\" and cannot be dropped");
             if (table->getSchema(branch).size() == 1) throw semantic_sql_error("the last column of a table cannot be dropped");
         }
     }

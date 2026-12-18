@@ -34,7 +34,7 @@ namespace Algebra {
             genInsertCall((void *)&insert_tuple_with_branchId);
         }
 
-        /// Inserts the rows of VALUES into a table with foreign keys, whose references are checked for all rows first
+        /// Inserts the rows of VALUES into a table with foreign keys or a primary key, which are checked for all rows first
         static void insert_checked_tuples(void ** tuples, size_t count, Table * table, QueryContext * context, branch_id_t branch)
         {
             std::vector<const Native::Sql::SqlTuple *> rows(count);
@@ -56,7 +56,7 @@ namespace Algebra {
             void ** pointers = array->pointers.data();
             _context.executionContext.acquireResource(std::move(array));
 
-            if (!table._references.empty()) {
+            if (ForeignKeys::checksInserts(table)) {
                 llvm::FunctionType * checkedTy = llvm::TypeBuilder<void (void *, size_t, void *, void *, branch_id_t), false>::get(_codeGen.getLLVMContext());
                 llvm::Function * checked = LLVMCompat::getOrInsertFunction(getThreadLocalCodeGen().getCurrentModuleGen().getModule(), "insert_checked_tuples", checkedTy);
                 getThreadLocalCodeGen().getCurrentModuleGen().addFunctionMapping(checked, (void *)&insert_checked_tuples);
@@ -110,7 +110,7 @@ namespace Algebra {
         static void insert_query_rows(InsertRows * rows, Table * table, QueryContext * context, branch_id_t branchId)
         {
             std::optional<ForeignKeys::InsertBatch> batch;
-            if (!table->_references.empty()) {
+            if (ForeignKeys::checksInserts(*table)) {
                 std::vector<const Native::Sql::SqlTuple *> all;
                 for (auto & row : rows->rows) all.push_back(row.get());
                 batch.emplace(*table, branchId, all);

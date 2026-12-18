@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <map>
 #include <stack>
 #include <string>
 #include <memory>
@@ -61,6 +62,8 @@ namespace semanticalAnalysis {
     }
 
     void SemanticAnalyser::construct_selects(AnalyzingContext& context, std::vector<std::pair<Column,std::string>> &selections) {
+        // per production the constants that columns equal, for the probes of indexes
+        std::map<std::string, std::map<ci_p_t, std::string>> equalities;
         for (auto &[column,valueString] : selections) {
             // Get iu
             iu_p_t iu;
@@ -77,17 +80,7 @@ namespace semanticalAnalysis {
                 iu = context.ius[column.table][column.name];
             }
 
-            // an equality with a constant on an indexed column lets the scan read only the candidates of the index
-            Operator * production = context.dangling_productions[column.table].get();
-            while (auto * select = dynamic_cast<Select *>(production)) production = &select->getChild();
-            auto * scan = dynamic_cast<TableScan *>(production);
-            if (scan != nullptr && scan->getIndex() == nullptr && valueString != Native::Sql::nullLiteral) {
-                Table & table = scan->getTable();
-                if (const BranchIndex * index = table.getIndex(iu->columnInformation->index, scan->getBranchId())) {
-                    auto key = Native::Sql::Value::castString(valueString, Sql::toNotNullableTy(iu->columnInformation->type));
-                    scan->setIndexProbe(index, BranchIndex::key(*key));
-                }
-            }
+            if (valueString != Native::Sql::nullLiteral) equalities[column.table][iu->columnInformation] = valueString;
 
             // Construct Expression
             auto constExp = std::make_unique<Expressions::Constant>(valueString, iu->columnInformation->type);
@@ -103,6 +96,33 @@ namespace semanticalAnalysis {
 
             //Update corresponding production by setting the Select operator as new root node
             context.dangling_productions[column.table] = std::move(select);
+        }
+
+        // equalities with constants on all columns of an index let the scan read only the candidates of the index, of the most columns
+        for (auto &[production, constants] : equalities) {
+            Operator * op = context.dangling_productions[production].get();
+            while (auto * select = dynamic_cast<Select *>(op)) op = &select->getChild();
+            auto * scan = dynamic_cast<TableScan *>(op);
+            if (scan == nullptr || scan->getIndex() != nullptr) continue;
+            const BranchIndex * best = nullptr;
+            for (auto &index : scan->getTable()._indexes) {
+                if (index->branch != scan->getBranchId() || (best != nullptr && best->columns.size() >= index->columns.size())) continue;
+                bool covered = true;
+                for (size_t column : index->columns) {
+                    covered = covered && std::any_of(constants.begin(), constants.end(), [&](auto &constant) { return constant.first->index == column; });
+                }
+                if (covered) best = index.get();
+            }
+            if (best == nullptr) continue;
+            std::string key;
+            for (size_t column : best->columns) {
+                for (auto &[ci, value] : constants) {
+                    if (ci->index != column) continue;
+                    key += BranchIndex::key(*Native::Sql::Value::castString(value, Sql::toNotNullableTy(ci->type)));
+                    break;
+                }
+            }
+            scan->setIndexProbe(best, key);
         }
     }
 

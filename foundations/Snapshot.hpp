@@ -25,5 +25,5 @@ public:
 
 private:
     static void storeTable(Writer & out, const Table & table);
-    static void loadTable(Reader & in, Table & table);
+    static void loadTable(Reader & in, Table & table, uint32_t version);
 };

@@ -1604,6 +1604,7 @@ namespace tardisParser {
                         throw syntactical_error("Expected 'KEY (' after 'PRIMARY'");
                     }
                     if (!stmt.primaryKey.empty()) throw syntactical_error("a table has one primary key");
+                    stmt.primaryKeyName = constraint;
                     for (auto & column : readList(tokenizer)) {
                         if (column.type != Type::identifier) throw syntactical_error("Expected column name, found '" + column.value + "'");
                         stmt.primaryKey.push_back(column.value);

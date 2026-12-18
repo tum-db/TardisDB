@@ -1,5 +1,6 @@
 #include "algebra/translation.hpp"
 
+#include <map>
 #include <memory>
 #include <stack>
 
@@ -450,7 +451,7 @@ public:
     }
 
     /// An index join, if a side is a scan (also below selections) of a table whose BranchIndex in the
-    /// scanned branch is on the column of a pair's expression of that side, and the other side, if it
+    /// scanned branch is on columns of pairs' expressions of that side, and the other side, if it
     /// is a scan, has at most 1/indexJoinRatio of the tuples of that table: a lookup per tuple (with its
     /// cache misses in the tree and the table) costs about as much as hashing 30 tuples of a scan; the
     /// right side first. \returns Whether it pushed one
@@ -465,23 +466,41 @@ public:
             physical_operator_op_t & indexed = rightIndexed ? rightChild : leftChild;
             if (scan == nullptr || Physical::IndexJoin::indexedScan(*indexed) == nullptr) continue;
             if (!forced && probeScan != nullptr && probeScan->getTable().size() * indexJoinRatio > scan->getTable().size()) continue;
+            // the pair of each column of the side that the join compares
+            std::map<size_t, size_t> pairOfColumn;
             for (size_t i = 0; i < op._joinExprVec.size(); ++i) {
                 auto & cmp = static_cast<Logical::Expressions::Comparison &>(*op._joinExprVec[i]);
                 auto * column = dynamic_cast<Logical::Expressions::Identifier *>(rightIndexed ? &cmp.getRightChild() : &cmp.getLeftChild());
                 if (column == nullptr || column->_iu->columnInformation == nullptr) continue;
-                const BranchIndex * index = scan->getTable().getIndex(column->_iu->columnInformation->index, scan->getBranchId());
-                if (index == nullptr || (forced && index->name != op._index)) continue;
-                // the pairs as (probe side, indexed side)
-                Physical::IndexJoin::join_pair_vec_t pairs;
-                for (auto & pair : joinPairs) {
-                    if (rightIndexed) pairs.emplace_back(std::move(pair.first), std::move(pair.second));
-                    else pairs.emplace_back(std::move(pair.second), std::move(pair.first));
-                }
-                physical_operator_op_t & probe = rightIndexed ? leftChild : rightChild;
-                _translated.push(std::make_unique<Physical::IndexJoin>(op, std::move(probe), std::move(indexed), *index,
-                                                                       std::move(pairs), i, _queryContext));
-                return true;
+                pairOfColumn.emplace(column->_iu->columnInformation->index, i);
             }
+            // the index of the branch whose columns the pairs cover: of the most columns, then of the first pair
+            const BranchIndex * index = nullptr;
+            std::vector<size_t> keyPairs;
+            for (auto & candidate : scan->getTable()._indexes) {
+                if (candidate->branch != scan->getBranchId() || (forced && candidate->name != op._index)) continue;
+                std::vector<size_t> pairs;
+                for (size_t column : candidate->columns) {
+                    auto pair = pairOfColumn.find(column);
+                    if (pair == pairOfColumn.end()) break;
+                    pairs.push_back(pair->second);
+                }
+                if (pairs.size() != candidate->columns.size()) continue;
+                if (index != nullptr && (pairs.size() < keyPairs.size() || (pairs.size() == keyPairs.size() && pairs.front() >= keyPairs.front()))) continue;
+                index = candidate.get();
+                keyPairs = std::move(pairs);
+            }
+            if (index == nullptr) continue;
+            // the pairs as (probe side, indexed side)
+            Physical::IndexJoin::join_pair_vec_t pairs;
+            for (auto & pair : joinPairs) {
+                if (rightIndexed) pairs.emplace_back(std::move(pair.first), std::move(pair.second));
+                else pairs.emplace_back(std::move(pair.second), std::move(pair.first));
+            }
+            physical_operator_op_t & probe = rightIndexed ? leftChild : rightChild;
+            _translated.push(std::make_unique<Physical::IndexJoin>(op, std::move(probe), std::move(indexed), *index,
+                                                                   std::move(pairs), std::move(keyPairs), _queryContext));
+            return true;
         }
         return false;
     }

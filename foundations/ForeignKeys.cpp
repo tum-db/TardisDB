@@ -4,6 +4,7 @@
 #include <deque>
 #include <unordered_set>
 
+#include "foundations/PrimaryKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
@@ -111,15 +112,20 @@ KeyMap & keyMap(Table & table, const std::vector<size_t> & columns)
 std::vector<std::pair<tid_t, tuple_p>> matching(Table & table, const std::vector<size_t> & columns, branch_id_t branch, const std::string & key,
                                                 tid_t except = invalid_tid, bool first = false)
 {
-    KeyMap & map = keyMap(table, columns);
     std::vector<tid_t> candidates;
-    {
-        std::lock_guard<std::mutex> lock(map.latch);
-        auto found = map.tids.find(key);
-        if (found != map.tids.end()) candidates = found->second;
+    if (const BranchIndex * index = table.getIndex(columns, branch)) {
+        // the branch's index on the columns, such as that of the primary key, which holds the versions the branch sees
+        index->lookup(key, candidates);
+    } else {
+        KeyMap & map = keyMap(table, columns);
+        {
+            std::lock_guard<std::mutex> lock(map.latch);
+            auto found = map.tids.find(key);
+            if (found != map.tids.end()) candidates = found->second;
+        }
+        std::sort(candidates.begin(), candidates.end());
+        candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     }
-    std::sort(candidates.begin(), candidates.end());
-    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     BranchReader reader(table.getDatabase(), branch);
     std::vector<std::pair<tid_t, tuple_p>> found;
     for (tid_t tid : candidates) {
@@ -260,8 +266,14 @@ void checkInsert(Table & table, branch_id_t branch, const SqlTuple & tuple)
     for (const ForeignKey * key : table._references) checkReference(*key, branch, tuple, invalid_tid);
 }
 
+bool inBatch(const Table & table)
+{
+    return batchTable == &table;
+}
+
 InsertBatch::InsertBatch(Table & table, branch_id_t branch, const std::vector<const SqlTuple *> & rows) : _previous(batchTable)
 {
+    if (!table.primaryKeyColumns().empty()) PrimaryKeys::checkBatch(table, branch, rows);
     for (const ForeignKey * key : table._references) {
         std::unordered_set<std::string> own; // the keys of the rows, which they may reference
         if (key->parent == &table) {

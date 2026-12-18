@@ -17,6 +17,7 @@
 #include "foundations/Database.hpp"
 #include "foundations/StringPool.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/PrimaryKeys.hpp"
 #include "foundations/version_management.hpp"
 #include "runtime/Array.hpp"
 #include "runtime/SqlValues.hpp"
@@ -29,7 +30,7 @@ using TypeID = Sql::SqlType::TypeID;
 namespace {
 
 const char magic[8] = {'T', 'A', 'R', 'D', 'I', 'S', 'D', 'B'};
-constexpr uint32_t formatVersion = 2; // 2: foreign keys at the end; 1 is read too
+constexpr uint32_t formatVersion = 2; // 2: the name of the primary key, indexes on several columns, foreign keys at the end; 1 is read too
 
 #if LAZY_MEMBERSHIP
 constexpr uint8_t lazyMembership = 1;
@@ -433,6 +434,7 @@ void Snapshot::storeTable(Writer & out, const Table & table)
 {
     out.u64(table._primaryKey.size());
     for (auto & column : table._primaryKey) out.string(column);
+    out.string(table._primaryKeyName);
 
     out.u64(table._columns.size());
     for (auto & [ci, vec] : table._columns) {
@@ -571,7 +573,8 @@ void Snapshot::storeTable(Writer & out, const Table & table)
     for (const BranchIndex * index : order) {
         std::shared_lock<std::shared_mutex> lock(index->_latch);
         out.string(index->name);
-        out.u64(index->column);
+        out.u64(index->columns.size());
+        for (size_t column : index->columns) out.u64(column);
         out.u32(index->branch);
         out.u8(index->_inherited);
         out.u64(index->_sources.size());
@@ -586,10 +589,11 @@ void Snapshot::storeTable(Writer & out, const Table & table)
     for (auto & index : table._indexes) out.u64(ids.at(index.get()));
 }
 
-void Snapshot::loadTable(Reader & in, Table & table)
+void Snapshot::loadTable(Reader & in, Table & table, uint32_t version)
 {
     table._primaryKey.resize(in.count());
     for (auto & column : table._primaryKey) column = in.string();
+    if (version >= 2) table._primaryKeyName = in.string();
 
     const uint64_t columns = in.count();
     for (uint64_t c = 0; c < columns; ++c) {
@@ -773,10 +777,13 @@ void Snapshot::loadTable(Reader & in, Table & table)
     std::vector<std::shared_ptr<BranchIndex>> indexes(in.count());
     for (size_t i = 0; i < indexes.size(); ++i) {
         std::string name = in.string();
-        const uint64_t column = in.u64();
+        std::vector<size_t> indexed(version >= 2 ? in.count() : 1);
+        for (size_t & column : indexed) {
+            column = in.u64();
+            if (column >= columns) corrupt("an index on a column out of range");
+        }
         const branch_id_t branch = in.u32();
-        if (column >= columns) corrupt("an index on a column out of range");
-        auto index = std::make_shared<BranchIndex>(std::move(name), column, branch);
+        auto index = std::make_shared<BranchIndex>(std::move(name), std::move(indexed), branch);
         index->_inherited = in.u8() != 0;
         for (uint64_t n = in.count(); n > 0; --n) {
             const uint64_t source = in.u64();
@@ -961,8 +968,16 @@ std::unique_ptr<Database> Snapshot::load(const std::string & path)
     for (uint64_t n = in.count(); n > 0; --n) {
         std::string name = in.string();
         auto table = std::make_unique<Table>(*db);
-        loadTable(in, *table);
+        loadTable(in, *table, version);
         if (table->_writes.size() != idents || table->_deleted.size() != idents) corrupt("write lists of the wrong size");
+        if (!table->_primaryKey.empty()) {
+            for (auto & column : table->_primaryKey) {
+                if (table->_columnsByName.count(column) == 0) corrupt("a primary key of no column");
+            }
+            std::string key = table->_primaryKeyName.empty() ? name + "_pkey" : table->_primaryKeyName;
+            table->setPrimaryKey(table->_primaryKey, std::move(key));
+            PrimaryKeys::complete(*table); // the indexes, which snapshots of format 1 lack
+        }
         db->_tables[name] = std::move(table);
     }
 

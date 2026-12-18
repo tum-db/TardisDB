@@ -66,7 +66,13 @@ void addVersion(Table & table, tid_t tid, const Native::Sql::SqlTuple & tuple);
 /// Before an insert into the branch: the keys the tuple references exist; throws Violation
 void checkInsert(Table & table, branch_id_t branch, const Native::Sql::SqlTuple & tuple);
 
-/// The rows one statement inserts into the branch at once: their references exist or are among the rows (a table that references itself); meanwhile their inserts skip checkInsert()
+/// \returns Whether the rows an insert into the table writes are checked (by InsertBatch, else one at a time): it references or has a primary key
+inline bool checksInserts(const Table & table) { return !table._references.empty() || !table.primaryKeyColumns().empty(); }
+
+/// \returns Whether an InsertBatch of the table is active, whose rows were checked
+bool inBatch(const Table & table);
+
+/// The rows one statement inserts into the branch at once: their keys are new (PrimaryKeys::checkBatch), their references exist or are among the rows (a table that references itself); meanwhile their inserts skip the checks of single rows
 class InsertBatch {
 public:
     InsertBatch(Table & table, branch_id_t branch, const std::vector<const Native::Sql::SqlTuple *> & rows);

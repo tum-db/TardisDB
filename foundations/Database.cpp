@@ -14,6 +14,7 @@
 
 #include "foundations/exceptions.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
 #include "third_party/ART/Tree.h"
 #include "foundations/version_management.hpp"
@@ -416,12 +417,12 @@ cg_bool_t genMembershipTest(BranchMembership & membership, cg_tid_t tid, llvm::V
 //-----------------------------------------------------------------------------
 // BranchIndex
 
-BranchIndex::BranchIndex(std::string name, size_t column, branch_id_t branch) :
-        name(std::move(name)), column(column), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey))
+BranchIndex::BranchIndex(std::string name, std::vector<size_t> columns, branch_id_t branch) :
+        name(std::move(name)), columns(std::move(columns)), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey))
 { }
 
 BranchIndex::BranchIndex(std::shared_ptr<const BranchIndex> parent, branch_id_t branch) :
-        name(parent->name), column(parent->column), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey)),
+        name(parent->name), columns(parent->columns), branch(branch), _tree(std::make_unique<ART_unsynchronized::Tree>(&BranchIndex::loadKey)),
         _sources(parent->_sources), _inherited(true)
 {
     // the sources hold every version the fork sees; one without entries would add only later ones, which it does not see
@@ -520,6 +521,18 @@ std::string BranchIndex::key(const Native::Sql::Value & value)
             const std::string text = Native::Sql::toString(value);
             appendString(out, reinterpret_cast<const uint8_t *>(text.data()), text.size());
         }
+    }
+    return out;
+}
+
+std::string BranchIndex::key(const Native::Sql::SqlTuple & tuple, const std::vector<size_t> & columns)
+{
+    if (columns.size() == 1) return key(*tuple.values.at(columns.front()));
+    std::string out;
+    for (size_t column : columns) {
+        std::string part = key(*tuple.values.at(column));
+        if (part.empty()) return std::string(); // NULL
+        out += part;
     }
     return out;
 }
@@ -926,10 +939,18 @@ std::vector<Sql::SqlType> Table::getTupleType() const {
     return tupleType;
 }
 
-BranchIndex * Table::getIndex(size_t column, branch_id_t branch) const
+void Table::setPrimaryKey(std::vector<std::string> columns, std::string name)
+{
+    _primaryKeyColumns.clear();
+    for (auto & column : columns) _primaryKeyColumns.push_back(_columnsByName.at(column));
+    _primaryKey = std::move(columns);
+    _primaryKeyName = std::move(name);
+}
+
+BranchIndex * Table::getIndex(const std::vector<size_t> & columns, branch_id_t branch) const
 {
     for (auto & index : _indexes) {
-        if (index->column == column && index->branch == branch) {
+        if (index->columns == columns && index->branch == branch) {
             return index.get();
         }
     }

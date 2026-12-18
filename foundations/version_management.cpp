@@ -16,6 +16,7 @@
 #include "codegen/LLVMCompat.hpp"
 #include "foundations/exceptions.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/PrimaryKeys.hpp"
 #include "sql/SqlTuple.hpp"
 #include "utils/general.hpp"
 
@@ -119,9 +120,9 @@ void index_tuple(Table & table, branch_id_t branch, tid_t tid, const Native::Sql
                  const Native::Sql::SqlTuple * previous) {
     for (auto & index : table._indexes) {
         if (index->branch != branch) continue;
-        std::string key = BranchIndex::key(*tuple.values[index->column]);
+        std::string key = index->key(tuple);
         // the index (or one it inherits) holds the version the branch saw, which has the same key
-        if (previous != nullptr && BranchIndex::key(*previous->values[index->column]) == key) continue;
+        if (previous != nullptr && index->key(*previous) == key) continue;
         index->add(key, tid);
     }
     if (!table._keyMaps.empty()) ForeignKeys::addVersion(table, tid, tuple);
@@ -189,6 +190,7 @@ tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & 
         if (ci->converted() && ci->valid < tuple.values.size()) tuple.values[ci->valid] = Native::Sql::Value::castString("true", Sql::getBoolTy(false));
     }
     if (!table._references.empty()) ForeignKeys::checkInsert(table, branch, tuple);
+    if (!table.primaryKeyColumns().empty() && !ForeignKeys::inBatch(table)) PrimaryKeys::check(table, branch, tuple);
     const tid_t tid = append_tuple(table, branch, [&](size_t column, void * ptr) {
         if (column < tuple.values.size()) tuple.values[column]->store(ptr);
     });
@@ -496,6 +498,7 @@ void update_tuple(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table, Query
     if (is_marked_as_dangling_tid(tid) && branch == master_branch_id) {
         throw std::runtime_error("no such tuple in the given branch");
     }
+    if (!table.primaryKeyColumns().empty()) PrimaryKeys::check(table, branch, tuple, tid);
     // the version before the update, for the actions of foreign keys that reference the table
     std::unique_ptr<Native::Sql::SqlTuple> old;
     if (ForeignKeys::involved(table)) old = ForeignKeys::checkUpdate(table, branch, tid, tuple);
@@ -932,11 +935,12 @@ void build_index(Table & table, BranchIndex & index) {
         const void * element = reader.visible(entry);
         if (element == nullptr) continue;
         auto version = load_version(tid, table, element);
-        if (!holds_value(table, *version, index.column)) {
-            throw InvalidOperationException("column " + table.getCI(index.column)->columnName + " converts on read; UPDATE ... SET " +
-                                            table.getCI(index.column)->columnName + " = " + table.getCI(index.column)->columnName + " converts it for the index");
+        for (size_t column : index.columns) {
+            if (holds_value(table, *version, column)) continue;
+            const std::string & name = table.getCI(column)->columnName;
+            throw InvalidOperationException("column " + name + " converts on read; UPDATE ... SET " + name + " = " + name + " converts it for the index");
         }
-        index.add(BranchIndex::key(*version->values[index.column]), tid);
+        index.add(index.key(*version), tid);
     }
 }
 
@@ -994,7 +998,7 @@ size_t alter_column_type(Table & table, branch_id_t branch, size_t column, Sql::
 void drop_column_indexes(Table & table, branch_id_t branch, size_t column) {
     auto & indexes = table._indexes;
     indexes.erase(std::remove_if(indexes.begin(), indexes.end(), [&](const std::shared_ptr<BranchIndex> & index) {
-        return index->branch == branch && index->column == column;
+        return index->branch == branch && std::find(index->columns.begin(), index->columns.end(), column) != index->columns.end();
     }), indexes.end());
 }
 
@@ -1253,22 +1257,30 @@ MergeResult merge_branch(Database & db, branch_id_t src, branch_id_t dst, MergeP
     for (auto & action : actions) {
         if (!action.tuple) continue;
         for (auto & index : action.table->_indexes) {
-            if (index->branch != dst || holds_value(*action.table, *action.tuple, index->column)) continue;
+            if (index->branch != dst) continue;
+            auto column = std::find_if(index->columns.begin(), index->columns.end(), [&](size_t c) { return !holds_value(*action.table, *action.tuple, c); });
+            if (column == index->columns.end()) continue;
             result.conflicts.push_back("tuple " + std::to_string(action.tid) + ": the index " + index->name + " of the target cannot take a value of column " +
-                                       action.table->getCI(index->column)->columnName + " that converts on read");
+                                       action.table->getCI(*column)->columnName + " that converts on read");
             break;
         }
     }
     // the foreign keys after the merge: conflicts, or the writes of their actions
+    std::unordered_map<Table *, std::unordered_map<tid_t, const Native::Sql::SqlTuple *>> changes;
+    for (auto & action : actions) {
+        if (action.kind == Kind::Delete) changes[action.table][action.tid] = nullptr;
+        else if (action.tuple) changes[action.table][action.tid] = action.tuple.get();
+    }
     ForeignKeys::MergeCheck foreignKeys;
     if (result.conflicts.empty() && !db._foreignKeys.empty()) {
-        std::unordered_map<Table *, std::unordered_map<tid_t, const Native::Sql::SqlTuple *>> changes;
-        for (auto & action : actions) {
-            if (action.kind == Kind::Delete) changes[action.table][action.tid] = nullptr;
-            else if (action.tuple) changes[action.table][action.tid] = action.tuple.get();
-        }
         foreignKeys = ForeignKeys::checkMerge(db, dst, changes);
         result.conflicts.insert(result.conflicts.end(), foreignKeys.conflicts.begin(), foreignKeys.conflicts.end());
+    }
+    // the primary keys after the merge and the actions of foreign keys: a written row may not take the key of another
+    if (result.conflicts.empty()) {
+        for (auto & cascade : foreignKeys.cascades) changes[cascade.table][cascade.tid] = cascade.tuple.get();
+        auto duplicates = PrimaryKeys::checkMerge(dst, changes);
+        result.conflicts.insert(result.conflicts.end(), duplicates.begin(), duplicates.end());
     }
     if (!result.conflicts.empty()) {
         return result;

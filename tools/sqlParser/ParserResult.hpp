@@ -233,6 +233,7 @@ namespace tardisParser {
         std::string tableName;
         std::vector<ColumnSpec> columns;
         std::vector<std::string> primaryKey; // the columns of PRIMARY KEY ( ... ), if any
+        std::string primaryKeyName; // of CONSTRAINT name PRIMARY KEY, else empty
         bool ifNotExists = false;            // CREATE TABLE IF NOT EXISTS: nothing if the table exists
         std::vector<ForeignKeySpec> foreignKeys;
     };
