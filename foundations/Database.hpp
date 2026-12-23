@@ -173,6 +173,9 @@ public:
 
     void set(tid_t tid, branch_id_t branch, bool value);
 
+    /// The tuple, which \p branch inserted and only it contains, belongs to no branch any more (the undo of the insert); beside readers of other branches
+    void forget(tid_t tid, branch_id_t branch);
+
     size_t size() const;
 
     /// \returns The memory held by the membership structures
@@ -223,6 +226,7 @@ class Database;
 struct VersionEntry;
 struct InPlaceWrites;
 namespace ForeignKeys { struct ForeignKey; struct KeyMap; }
+namespace Wal { class Log; }
 
 /// Grace periods for the in-place writes of main (see InPlaceWrites in version_management.hpp): a
 /// statement that may read the tuples of a table in place enters its epochs once it holds its
@@ -420,7 +424,7 @@ public:
 
     BranchMembership & getMembership() { return _membership; }
 
-    Database & getDatabase() const;
+    Database & getDatabase() const { return _db; }
 
     std::vector<Sql::SqlType> getTupleType() const;
 
@@ -467,6 +471,9 @@ private:
     size_t _capacity = 0;
 
 public:
+    /// a table of TemporaryTables, which statements write without journal (Journal.hpp)
+    bool temporary = false;
+
     std::vector<std::unique_ptr<VersionEntry>> _version_mgmt_column;
     /// per tuple: the identifier of the in-place version if it heads the chain, otherwise invalid_ident;
     /// lets the compiled scan decide visibility without dereferencing the version entry
@@ -655,4 +662,7 @@ public:
     /// held exclusive by the statements that change tables or branches (CREATE, DROP, MERGE, COPY),
     /// shared by all others, which then latch the tables they access
     SharedLatch _catalogLatch;
+
+    /// the write-ahead log of a database with a data directory (Wal.hpp), or nullptr
+    std::unique_ptr<Wal::Log> _wal;
 };

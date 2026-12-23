@@ -202,7 +202,8 @@ DROP BRANCH b17 CASCADE;
 including randomised comparisons with a reference model. Statements may be issued from several threads
 at once (one agent per branch); NOTES.md, concurrent clients, describes what excludes what. In
 `pgserver`, a transaction block (`BEGIN` ... `COMMIT`) has snapshot isolation in a private branch that
-`COMMIT` merges back and `ROLLBACK` drops. `ALTER COLUMN ... TYPE` puts a column of the new type in the
+`COMMIT` merges back and `ROLLBACK` drops. A statement that fails leaves no writes (`SET atomic_statements = off`
+keeps them, for comparisons), and a data directory makes the database durable ([below](#a-data-directory-sql--d-and-pgserver--d)). `ALTER COLUMN ... TYPE` puts a column of the new type in the
 place of the old one in the branch; versions without its value convert the old one on read, and `SET
 alter_column_type = eager` (the default) or `lazy` decides whether the statement rewrites them
 (`test/alter_type_test.cpp`). Strings cast explicitly to numbers, dates and the other types, and the string
@@ -305,7 +306,7 @@ database](#saving-and-reloading-a-database)). `schemas/` holds the schemas of TP
 fail. `SHOW TABLES`, `SHOW COLUMNS FROM table`, `SHOW BRANCHES` (each branch with the branch it was
 forked from), `SHOW MERGES` (the pairs of branches merged so far, source and target) and `SHOW
 DATABASES` list the catalog in any client. `pgserver -l FILE` starts with a [snapshot](#snapshots-store-and-load)
-as the database `tardisdb`. The `Dockerfile` at the top builds `pgserver` with LLVM 18 and starts it on port 5432
+as the database `tardisdb`, and `pgserver -D DIR` keeps it in a [data directory](#a-data-directory-sql--d-and-pgserver--d). The `Dockerfile` at the top builds `pgserver` with LLVM 18 and starts it on port 5432
 (`docker build -t tardisdb .`, `docker run --rm -p 127.0.0.1:5432:5432 tardisdb`); it has no
 authentication.
 
@@ -454,7 +455,7 @@ benchmark runs share the machine with it; give `pgserver` other cores with `--pg
 
 ## SQL shell
 
-`sql` starts an empty in-memory database with an interactive prompt; `sql FILE...` executes the files and quits
+`sql` starts an empty in-memory database with an interactive prompt (`sql -D DIR`: the database of a [data directory](#a-data-directory-sql--d-and-pgserver--d)); `sql FILE...` executes the files and quits
 (a snapshot among them is loaded instead; with only snapshots, the prompt follows).
 Statements end with `;` and may span several lines. The arrow keys scroll through earlier statements,
 which are kept in `~/.tardisdb_history`. `\?` lists the backslash commands: `\q` (quit), `\i FILE`
@@ -473,8 +474,36 @@ mean and deviation of the execution and compilation times of its runs, in second
 
 ## Saving and reloading a database
 
-TardisDB keeps its tables in main memory and writes nothing to disk by itself (no log, no checkpoints):
-quitting `sql` or stopping `pgserver` loses the database unless it was stored.
+TardisDB keeps its tables in main memory. In a data directory (`-D`), a write-ahead log makes each statement
+durable before it returns, and the next start recovers the database from it. Without one, TardisDB writes nothing
+to disk by itself: quitting `sql` or stopping `pgserver` loses the database unless it was stored.
+
+### A data directory: `sql -D` and `pgserver -D`
+
+```
+~/TardisDB/build/sql -D mydata               # creates mydata if needed, or recovers its database
+~/TardisDB/build/pgserver -D mydata          # the database tardisdb lives in mydata
+```
+
+* **The log**: every statement that changes the database appends a record to `mydata/wal.N` while it still holds its
+  latches, so the log has the order in which statements saw each other's writes. `INSERT`, `UPDATE`, `DELETE` and
+  `COPY` log the rows they wrote, with the writes of the actions of foreign keys; `CREATE`, `ALTER`, `CREATE BRANCH`,
+  `MERGE` and `DROP BRANCH` log their text, which recovery executes again. A statement returns once its record is on
+  disk (`fdatasync`); statements of several sessions that end together share one sync. Statements inside a transaction
+  block are logged as they run, and `COMMIT` waits for the disk.
+* **Recovery** loads the snapshot of the last checkpoint (`mydata/snapshot.N`), replays the log after it, and then
+  drops the private branches of the transactions that were open (their writes are lost, as a crash rolls them back).
+  A record that a crash cut off ends the log; it is discarded. A failed `ALTER TABLE` and the rows of undone inserts are
+  logged too, so that the replay arrives at the same state.
+* **Checkpoints**: `CHECKPOINT` writes a snapshot of the database as the next generation and starts an empty log; a
+  statement after which the log exceeds `TARDISDB_CHECKPOINT_SIZE` (suffix K, M or G; 1 GiB by default) writes one
+  itself. A checkpoint holds all statements off while it writes, and waits until no transaction is open.
+  `\load FILE` in a data directory replaces the database and makes a checkpoint of it.
+* A lock file keeps a second process out of the directory. Only the database `tardisdb` of `pgserver` is in the
+  directory; databases made with `CREATE DATABASE` stay in memory. Copying the directory of a stopped process is a backup.
+
+A statement that fails leaves no writes, with or without a data directory: an error in its last row also undoes
+its first rows, and the actions of foreign keys that it triggered (`foundations/Journal.*`, `test/wal_test.cpp`).
 
 ### Snapshots: `\store` and `\load`
 

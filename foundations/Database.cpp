@@ -14,6 +14,7 @@
 
 #include "foundations/exceptions.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/Wal.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
 #include "third_party/ART/Tree.h"
@@ -302,6 +303,17 @@ void BranchMembership::set(tid_t tid, branch_id_t branch, bool value)
     _states[tid] |= diverged;
 #else
     _bitmap.set(tid, branch, value);
+#endif
+}
+
+void BranchMembership::forget(tid_t tid, branch_id_t branch)
+{
+#if LAZY_MEMBERSHIP
+    (void) branch;
+    // no entry decides any more
+    __atomic_store_n(&_states[tid], uint8_t(0), __ATOMIC_RELAXED);
+#else
+    _bitmap.set(tid, branch, false);
 #endif
 }
 
@@ -927,9 +939,6 @@ std::vector<std::string> Table::getColumnNames() const
     return names;
 }
 
-Database & Table::getDatabase() const {
-    return _db;
-}
 
 std::vector<Sql::SqlType> Table::getTupleType() const {
     std::vector<Sql::SqlType> tupleType;
@@ -1013,6 +1022,7 @@ TemporaryTables::~TemporaryTables() {
 Table & TemporaryTables::create(const std::vector<std::pair<std::string, Sql::SqlType>> & columns) {
     _tables.push_back(_db.createTemporaryTable());
     Table & table = *_tables.back();
+    table.temporary = true;
     for (auto & [name, type] : columns) table.addColumn(name, type);
     return table;
 }

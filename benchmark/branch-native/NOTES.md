@@ -1495,3 +1495,58 @@ plans with keys of one and two columns, foreign keys, snapshots, columns); the s
 1.54 s without a key, `COPY` 1.19 against 0.54 s (`CREATE INDEX` on the loaded table takes 0.86 s, so maintaining the
 index while loading is cheaper than building it afterwards); a point query executes in 0.12 instead of 0.6 ms; updating
 another column of 100 000 rows takes 55 against 23 ms, updating their key 61 against 13 ms.
+
+# Atomic statements and the write-ahead log
+
+**Atomic statements** (`foundations/Journal.*`). The latches of a statement that writes rows (`INSERT`, `UPDATE`,
+`DELETE`, `COPY`) hold a `Journal`, which `version_management` tells of each write right after it; the workers of
+`Parallel` take the journal of the thread that started them. If the statement fails, the end of its latches undoes the
+writes, newest first, before any other statement can see them (writers of a branch exclude its readers):
+* an insert keeps its tid; the row becomes a member of no branch (`kill_rows`: the bitmap bit of the branch, or the
+  lazy state byte), and the branch's version map no longer points at it;
+* a write in place (main, or a branch that inserted the tuple under its current identifier) gets its values back:
+  from the copy the write moved into the chain, or from the columns the journal saved before (`overwrite_own_versions`);
+* a deferred write of main (`InPlaceWrites`) gets the values in place, which stay until the statement ends;
+* a new version of a branch takes the values of the version it replaced; it stays in the chain, since writers of other
+  branches may have prepended to it meanwhile, and only the branch sees it;
+* a delete sets the membership again, and the write lists (`_writes`, `_deleted`) get their old contents, so that
+  `DIFF`, `MERGE` and the commits of transactions do not see the undone tuples.
+Index and key-map entries stay (readers check candidates anyway). Entries take 40 bytes, and runs of consecutive
+tuples share one, so an update of 200 000 tuples needs a few entries and 8 bytes of saved values per tuple.
+`SET atomic_statements = off` switches journals off for the statements of the thread (for comparisons).
+
+**The log** (`foundations/Wal.*`). A data directory holds `snapshot.G` (absent for G = 0), `wal.G` and `lock`. Records
+are framed by their length and CRC-32C: `Writes` (the operations of a statement: insert, update, delete and dead rows,
+by table name, branch id and tid, each tuple column by column as stored in place, text, arrays and lambdas with their
+bytes, `Snapshot::encodeValue`), `Statement` (branch, `alter_column_type` and text of a statement that changes the
+catalog or branches), `FollowUpFailed`, `Begin`, `Commit` and `Rollback`. A journal encodes the operations as the
+writes happen; `StatementLatches` appends its record, or the statement's text, before it releases its latches, so the
+order of the log is one in which each statement saw the writes of those before it (inserts into a table hold its
+insert latch for the whole statement, so tids are assigned in log order). The thread then waits for the sync
+(`Wal::awaitDurable`, at the end of `QueryCompiler::execute`): the first waiting thread writes everything appended so
+far and syncs once for the others. A failure of the log refuses all later records.
+* **Replay** applies `Writes` without checks or actions of keys (`redo_insert`, `redo_update`, `redo_delete`,
+  `redo_dead_rows`, checking that inserts get the logged tids), executes `Statement` records (a failure must be followed
+  by `FollowUpFailed`, unless the log ends there), and repeats the transactions' forks, merges (with
+  `FirstCommitterWins`, including their conflicts) and drops. Records after the first incomplete or corrupt one are
+  discarded, and the file is cut there. Transactions still open after the replay are dropped and get a `Rollback`
+  record, so that a later recovery agrees.
+* **Checkpoints** hold the catalog latch exclusive: flush, `Snapshot::write(..., sync)` to `snapshot.G+1` (temporary
+  file, fsync, rename, fsync of the directory), create the empty `wal.G+1`, delete generation G. Recovery takes the
+  newest snapshot, refuses a log of a later generation and deletes older ones; log positions keep growing across
+  files, so a thread may still wait for a position of the previous file.
+* Recovery executes `Statement` records with the compiler, so it needs the same build; a statement whose follow-ups
+  (`ALTER COLUMN ... TYPE`) ran while other statements interleaved replays them right after it.
+
+Checks: `test/wal_test.cpp` (8 tests: atomic statements in main and branches, with cascades of foreign keys; recovery
+of text, numerics, arrays, dates and lambdas through branches, merges, `ALTER`, `CREATE INDEX`, `COPY` and two
+checkpoints; transactions committed, rolled back, conflicting and open at the end; dead rows; failed follow-ups; torn
+and corrupt ends; the lock, `\load` and stray generations). The suite passes with the default options (309), with
+interval visibility and lazy membership (309) and with `BUFFER_MANAGEMENT` (321). A `kill -9` of `sql -D` during a
+script of single-row inserts each followed by an update of all 10 rows of a table recovered 932 inserts and 932 whole
+updates; four concurrent `pgserver` sessions writing one table in main and three branches, with transactions,
+recovered to the same results after `kill -9` (4800 records). Costs (RelWithDebInfo, medians of 9 runs on a loaded
+machine, against the commit before): `INSERT ... SELECT` and `COPY` of 1 M rows within noise; updating 200 000 rows of
+main in place 58 against 41 ms the first time, 20.4 against 19.0 ms when repeated; a branch's first update of them 87
+against 76 ms, its second 66 against 50 ms; deleting them 33 against 28 ms in main and 58 against 53 ms in a branch. The
+log's sync costs about 0.6 ms per statement of one session (2000 single-row statements: 3.9 against 2.7 s).

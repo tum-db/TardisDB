@@ -26,6 +26,7 @@
 
 #include "foundations/Database.hpp"
 #include "foundations/Snapshot.hpp"
+#include "foundations/Wal.hpp"
 #include "queryCompiler/queryCompiler.hpp"
 #include "runtime/SqlTuple.hpp"
 #include <readline/readline.h>
@@ -442,7 +443,7 @@ static void printHelp()
               << "  \\d TABLE  Describe table\n"
               << "  \\b        List branches\n"
               << "  \\store FILE  Store the database with its branches, versions and indexes in FILE\n"
-              << "  \\load FILE   Replace the database by the one stored in FILE (also: sql FILE)\n"
+              << "  \\load FILE   Replace the database by the one stored in FILE (also: sql FILE); with -D, a checkpoint of it\n"
               << "  \\timing   Toggle timing display (compilation and execution)\n"
               << "  \\o FILE   Send query results to FILE; \\o alone back to the terminal\n"
               << "  \\t [on|off]  Rows only (no header, no row count); off by default\n"
@@ -566,7 +567,9 @@ static bool handleBackslash(std::unique_ptr<Database> & db, const std::string & 
                 Snapshot::store(*db, filename);
                 std::cout << "Stored the database in " << filename << std::endl;
             } else {
-                db = Snapshot::load(filename);
+                auto loaded = Snapshot::load(filename);
+                Wal::replace(*db, *loaded); // in a data directory: the checkpoint of the loaded database
+                db = std::move(loaded);
                 std::cout << "Loaded the database from " << filename << std::endl;
             }
         } catch (const std::exception & e) {
@@ -697,12 +700,25 @@ int main(int argc, char * argv[])
 
     {
         auto db = std::make_unique<Database>();
-        // sql FILE...: load the snapshots, execute the other files and quit, or prompt if there are only snapshots
+        // sql [-D DIR] FILE...: open the data directory, load the snapshots, execute the other files and quit, or prompt if there are only snapshots
         bool showTiming = false, scripts = false;
         for (int i = 1; i < argc; ++i) {
-            if (Snapshot::isSnapshot(argv[i])) {
+            if (std::string(argv[i]) == "-D") {
+                if (i + 1 == argc) {
+                    std::cerr << "usage: " << argv[0] << " [-D DIRECTORY] [FILE...]" << std::endl;
+                    return 1;
+                }
                 try {
-                    db = Snapshot::load(argv[i]);
+                    db = Wal::open(argv[++i]);
+                } catch (const std::exception & e) {
+                    std::cerr << "Error: " << e.what() << std::endl;
+                    return 1;
+                }
+            } else if (Snapshot::isSnapshot(argv[i])) {
+                try {
+                    auto loaded = Snapshot::load(argv[i]);
+                    Wal::replace(*db, *loaded);
+                    db = std::move(loaded);
                 } catch (const std::exception & e) {
                     std::cerr << "Error: " << e.what() << std::endl;
                     return 1;

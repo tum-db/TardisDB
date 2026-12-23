@@ -117,6 +117,9 @@ namespace QueryCompiler {
     /// ROLLBACK
     void rollbackTransaction(Database & db, const Transaction & transaction);
 
+    /// CHECKPOINT: a snapshot of the database in its data directory, which starts an empty write-ahead log (Wal.hpp); throws without a data directory or while a transaction is open
+    void checkpoint(Database & db);
+
     /// EXPLAIN [ ANALYZE ] [ VERBOSE ] [ ( option , ... ) ] statement, with the options ANALYZE and VERBOSE [ boolean ] and FORMAT
     /// JSON (VERBOSE: the outputs of every operator, named, which executePlan() reads back): one row with one column "QUERY PLAN" (text), the plan in JSON as PostgreSQL's FORMAT JSON
     /// shapes it: the tree of physical operators ("Node Type", the relation and branches, conditions and

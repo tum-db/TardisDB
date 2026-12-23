@@ -35,6 +35,7 @@
 #include "foundations/LegacyTypes.hpp"
 #include "foundations/Parallel.hpp"
 #include "foundations/Snapshot.hpp"
+#include "foundations/Wal.hpp"
 #include "foundations/exceptions.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
@@ -729,7 +730,7 @@ private:
                 if (_inBlock) throw SqlError("25001", "SET branch cannot run inside a transaction block");
                 setBranch(match[2].str());
             } else {
-                // enable_hashjoin, enable_mergejoin, enable_indexjoin and alter_column_type: for the session, whose statements run in its thread
+                // enable_hashjoin, enable_mergejoin, enable_indexjoin, alter_column_type and atomic_statements: for the session, whose statements run in its thread
                 try {
                     QueryCompiler::setSetting(match[1].str(), match[2].str());
                 } catch (const std::invalid_argument & e) {
@@ -768,6 +769,7 @@ private:
             QueryCompiler::setSetting("enable_mergejoin", "on");
             QueryCompiler::setSetting("enable_indexjoin", "on");
             QueryCompiler::setSetting("alter_column_type", "eager");
+            QueryCompiler::setSetting("atomic_statements", "on");
             outcome.tag = first == "discard" ? "DISCARD ALL" : "RESET";
         } else if (s == "select version()" || s == "select current_database()" || s == "select current_schema()") {
             outcome.returnsRows = true;
@@ -1332,18 +1334,23 @@ int main(int argc, char ** argv)
 {
     std::string host = "127.0.0.1";
     int port = 5432;
-    std::string snapshot;
+    std::string snapshot, directory;
     int opt;
-    while ((opt = getopt(argc, argv, "h:p:t:l:")) != -1) {
+    while ((opt = getopt(argc, argv, "h:p:t:l:D:")) != -1) {
         switch (opt) {
             case 'h': host = optarg; break;
             case 'l': snapshot = optarg; break;
+            case 'D': directory = optarg; break;
             case 'p': port = atoi(optarg); break;
             case 't': Parallel::threads = std::max(1, atoi(optarg)); break;
             default:
-                std::cerr << "usage: " << argv[0] << " [-h host] [-p port] [-t threads] [-l snapshot]" << std::endl;
+                std::cerr << "usage: " << argv[0] << " [-h host] [-p port] [-t threads] [-l snapshot | -D directory]" << std::endl;
                 return 1;
         }
+    }
+    if (!snapshot.empty() && !directory.empty()) {
+        std::cerr << "pgserver: -l and -D exclude each other" << std::endl;
+        return 1;
     }
     // necessary for the LLVM JIT compiler
     llvm::InitializeNativeTarget();
@@ -1358,6 +1365,16 @@ int main(int argc, char ** argv)
             return 1;
         }
         std::cerr << "pgserver: loaded " << snapshot << " as the database tardisdb" << std::endl;
+    }
+    if (!directory.empty()) {
+        // the database tardisdb lives in the data directory: recovered at the start, logged while it runs
+        try {
+            databases.put("tardisdb", std::shared_ptr<Database>(Wal::open(directory)));
+        } catch (const std::exception & e) {
+            std::cerr << "pgserver: " << e.what() << std::endl;
+            return 1;
+        }
+        std::cerr << "pgserver: opened the data directory " << directory << " as the database tardisdb" << std::endl;
     }
 
     int listener = ::socket(AF_INET, SOCK_STREAM, 0);

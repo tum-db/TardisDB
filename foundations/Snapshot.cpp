@@ -12,6 +12,9 @@
 #include <string_view>
 #include <type_traits>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <boost/dynamic_bitset.hpp>
 
 #include "foundations/Database.hpp"
@@ -337,16 +340,15 @@ void storeWithPayloads(Snapshot::Writer & out, const uint8_t * data, size_t size
     }
 }
 
-void loadValue(Snapshot::Reader & in, uint8_t * slot, SqlType type)
+/// Points the slot of text, an array or a lambda at the bytes stored of it as \p kind
+void placePayload(uint8_t * slot, SqlType type, uint8_t kind, const std::string & bytes)
 {
-    const uint8_t kind = in.u8();
     if (kind == InPlace) return;
     if (kind == Null) {
         std::memset(slot, 0, pointerSize(type)); // the handle; the null indicator follows it
         return;
     }
     if (kind != Outside) corrupt("an unknown kind of value");
-    const std::string bytes = in.string();
     if (type.typeID == TypeID::LambdaID) {
         const Lambdas::Lambda * lambda = Lambdas::parse(bytes, type.length);
         std::memcpy(slot, &lambda, sizeof(lambda));
@@ -363,6 +365,12 @@ void loadValue(Snapshot::Reader & in, uint8_t * slot, SqlType type)
     } else {
         Native::Sql::Arrays::storeHandle(slot, Native::Sql::Arrays::Handle{begin, n});
     }
+}
+
+void loadValue(Snapshot::Reader & in, uint8_t * slot, SqlType type)
+{
+    const uint8_t kind = in.u8();
+    placePayload(slot, type, kind, kind == Outside ? in.string() : std::string());
 }
 
 /// The bytes of a tuple, then those of its text and arrays
@@ -426,6 +434,45 @@ auto sortedKeys(const Map & map)
 }
 
 } // namespace
+
+void Snapshot::encodeValue(std::string & out, const Native::Sql::Value & value, SqlType type, size_t size)
+{
+    std::vector<uint64_t> slot((size + 7) / 8 + 1, 0);
+    auto * bytes = reinterpret_cast<uint8_t *>(slot.data());
+    value.store(bytes);
+    out.append(reinterpret_cast<const char *>(bytes), size);
+    if (!holdsPointer(type)) return;
+    const Payload payload = classify(bytes, type);
+    out.push_back(static_cast<char>(payload.kind));
+    if (payload.kind != Outside) return;
+    const uint64_t n = payload.bytes.size();
+    out.append(reinterpret_cast<const char *>(&n), sizeof(n));
+    out.append(payload.bytes.data(), payload.bytes.size());
+}
+
+Native::Sql::value_op_t Snapshot::decodeValue(std::string_view & in, SqlType type, size_t size)
+{
+    auto take = [&](size_t n) {
+        if (in.size() < n) corrupt("a value ends early");
+        std::string_view taken = in.substr(0, n);
+        in.remove_prefix(n);
+        return taken;
+    };
+    std::vector<uint64_t> slot((size + 7) / 8 + 1, 0);
+    auto * bytes = reinterpret_cast<uint8_t *>(slot.data());
+    std::memcpy(bytes, take(size).data(), size);
+    if (holdsPointer(type)) {
+        const uint8_t kind = static_cast<uint8_t>(take(1)[0]);
+        std::string payload;
+        if (kind == Outside) {
+            uint64_t n = 0;
+            std::memcpy(&n, take(sizeof(n)).data(), sizeof(n));
+            payload = std::string(take(n));
+        }
+        placePayload(bytes, type, kind, payload);
+    }
+    return Native::Sql::Value::load(bytes, type);
+}
 
 //-----------------------------------------------------------------------------
 // tables
@@ -810,6 +857,11 @@ void Snapshot::loadTable(Reader & in, Table & table, uint32_t version)
 void Snapshot::store(Database & db, const std::string & path)
 {
     std::unique_lock<SharedLatch> catalog(db._catalogLatch);
+    write(db, path, false);
+}
+
+void Snapshot::write(Database & db, const std::string & path, bool sync)
+{
     ModuleScope scope;
     for (auto & [id, branch] : db._branches) {
         if (branch->transaction) throw std::runtime_error("a transaction is open");
@@ -895,6 +947,7 @@ void Snapshot::store(Database & db, const std::string & path)
             out.u8(static_cast<uint8_t>(key->onUpdate));
         }
         out.finish();
+        if (sync) syncFile(temporary);
     } catch (...) {
         std::remove(temporary.c_str());
         throw;
@@ -903,6 +956,24 @@ void Snapshot::store(Database & db, const std::string & path)
         std::remove(temporary.c_str());
         throw std::runtime_error("could not rename \"" + temporary + "\" to \"" + path + "\"");
     }
+    if (sync) syncDirectory(path);
+}
+
+void Snapshot::syncFile(const std::string & path)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0 || ::fsync(fd) != 0) {
+        const std::string error = std::strerror(errno);
+        if (fd >= 0) ::close(fd);
+        throw std::runtime_error("could not sync \"" + path + "\": " + error);
+    }
+    ::close(fd);
+}
+
+void Snapshot::syncDirectory(const std::string & path)
+{
+    const size_t slash = path.find_last_of('/');
+    syncFile(slash == std::string::npos ? "." : slash == 0 ? "/" : path.substr(0, slash));
 }
 
 bool Snapshot::isSnapshot(const std::string & path)

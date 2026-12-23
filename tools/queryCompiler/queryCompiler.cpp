@@ -15,7 +15,9 @@
 #include <deque>
 #include <cstdio>
 #include <mutex>
+#include <cctype>
 #include <exception>
+#include <iostream>
 #include <map>
 #include <optional>
 #include <regex>
@@ -49,6 +51,8 @@
 #include "semanticAnalyser/SemanticAnalyser.hpp"
 #include "semanticAnalyser/Lambda.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/Journal.hpp"
+#include "foundations/Wal.hpp"
 #include "runtime/SqlTuple.hpp"
 #include "runtime/SqlValues.hpp"
 #include "sql/SqlCasts.hpp"
@@ -58,6 +62,10 @@
 namespace QueryCompiler {
 
     Latching latching = Latching::Branch;
+
+    namespace settings {
+        extern thread_local bool eagerConversion;
+    }
 
     namespace {
 
@@ -125,7 +133,74 @@ namespace QueryCompiler {
     public:
         /// \p query: the relations the query of an INSERT reads (its table is then latched exclusive, for any number of rows)
         StatementLatches(Database & db, semanticalAnalysis::SQLParserResult & statement, const Transaction * transaction = nullptr,
-                         const std::vector<std::string> * query = nullptr) {
+                         const std::vector<std::string> * query = nullptr) : _db(db), _uncaught(std::uncaught_exceptions()) {
+            using OpType = semanticalAnalysis::SQLParserResult::OpType;
+            if (db._wal != nullptr && statement.opType != OpType::Select && db._wal->failed()) {
+                throw std::runtime_error("the write-ahead log has failed: the database takes no more writes");
+            }
+            acquire(db, statement, transaction, query);
+            // the writes of rows are journaled, the other changes logged as statements (Journal.hpp, Wal.hpp)
+            switch (statement.opType) {
+                case OpType::Insert: case OpType::Update: case OpType::Delete: case OpType::Copy:
+                    if (Journal::current() == nullptr && (atomic_statements || db._wal != nullptr)) _journal.emplace(db, db._wal != nullptr && Wal::recordsRows());
+                    break;
+                case OpType::Select: case OpType::Unknown:
+                    break;
+                default:
+                    _logsStatement = true;
+            }
+        }
+
+        /// Latches the branches a read accesses, once the analysis has found them
+        void latchReadBranches(Database & db, const std::set<branch_id_t> & branches) {
+            if (_readsBranches) {
+                for (branch_id_t branch : branches) {
+                    auto it = db._branches.find(branch);
+                    if (it != db._branches.end()) _sharedBranches.emplace_back(it->second->latch);
+                }
+            }
+            // from now on, the statement waits for no other one
+            for (Table * table : _readTables) {
+                _epochs.emplace_back(table, table->_readers.enter());
+            }
+        }
+
+        ~StatementLatches() {
+            // under the latches, so that the log has the order in which the statements saw each other's writes
+            try {
+                endJournal();
+            } catch (const std::exception & e) {
+                std::cerr << "the end of a statement failed: " << e.what() << std::endl;
+            }
+            for (auto & [table, slot] : _epochs) {
+                table->_readers.leave(slot);
+            }
+            if (_inPlaceTable != nullptr) {
+                finish_in_place_writes(*_inPlaceTable, _inPlaceWrites);
+            }
+        }
+
+    private:
+        /// Commits the journal, or undoes its writes if the statement failed, and appends the record of the statement to the log
+        void endJournal() {
+            const bool failed = std::uncaught_exceptions() > _uncaught;
+            std::string record;
+            if (_journal) {
+                record = failed ? _journal->rollback() : _journal->commit();
+                _journal.reset();
+            } else if (_logsStatement && !failed && _db._wal != nullptr) {
+                if (const Wal::StatementScope * scope = Wal::StatementScope::current()) {
+                    Wal::putU8(record, Wal::Statement);
+                    Wal::putString(record, scope->branch);
+                    Wal::putU8(record, settings::eagerConversion);
+                    Wal::putString(record, scope->text);
+                }
+            }
+            if (!record.empty()) Wal::append(_db, record);
+        }
+
+        void acquire(Database & db, semanticalAnalysis::SQLParserResult & statement, const Transaction * transaction,
+                     const std::vector<std::string> * query) {
             using OpType = semanticalAnalysis::SQLParserResult::OpType;
             // a transaction's statement is confined to its snapshot under the latches, since BEGIN changes the catalog
             if (latching == Latching::Serial) {
@@ -234,30 +309,11 @@ namespace QueryCompiler {
             }
         }
 
-        /// Latches the branches a read accesses, once the analysis has found them
-        void latchReadBranches(Database & db, const std::set<branch_id_t> & branches) {
-            if (_readsBranches) {
-                for (branch_id_t branch : branches) {
-                    auto it = db._branches.find(branch);
-                    if (it != db._branches.end()) _sharedBranches.emplace_back(it->second->latch);
-                }
-            }
-            // from now on, the statement waits for no other one
-            for (Table * table : _readTables) {
-                _epochs.emplace_back(table, table->_readers.enter());
-            }
-        }
-
-        ~StatementLatches() {
-            for (auto & [table, slot] : _epochs) {
-                table->_readers.leave(slot);
-            }
-            if (_inPlaceTable != nullptr) {
-                finish_in_place_writes(*_inPlaceTable, _inPlaceWrites);
-            }
-        }
-
     private:
+        Database & _db;
+        const int _uncaught;                // exceptions in flight when the statement began
+        std::optional<Journal> _journal;    // of a statement that writes rows
+        bool _logsStatement = false;        // a statement that changes the catalog or branches
         bool _readsBranches = false;
         bool _writesInPlace = false;
         std::vector<Table *> _readTables; // held shared, may be read in place
@@ -303,14 +359,21 @@ namespace QueryCompiler {
         Transaction transaction{branch, "_tx" + std::to_string(++transactions)};
         branch_id_t snapshot = db.createBranch(transaction.snapshot, parent->second);
         db._branches.at(snapshot)->transaction = true;
+        Wal::append(db, Wal::record(Wal::Begin, {transaction.snapshot, branch}));
         return transaction;
     }
 
     void commitTransaction(Database & db, const Transaction & transaction) {
-        TransactionLatch latch(db);
-        const branch_id_t snapshot = db._branchMapping.at(transaction.snapshot);
-        MergeResult result = merge_branch(db, snapshot, db._branches.at(snapshot)->parent_id, MergePolicy::FirstCommitterWins);
-        drop_branches(db, {snapshot});
+        MergeResult result;
+        {
+            TransactionLatch latch(db);
+            const branch_id_t snapshot = db._branchMapping.at(transaction.snapshot);
+            result = merge_branch(db, snapshot, db._branches.at(snapshot)->parent_id, MergePolicy::FirstCommitterWins);
+            drop_branches(db, {snapshot});
+            // the replay merges as the commit did, also with its conflicts
+            Wal::append(db, Wal::record(Wal::Commit, {transaction.snapshot}));
+        }
+        Wal::awaitDurable();
         if (!result.conflicts.empty()) {
             const size_t shown = std::min<size_t>(result.conflicts.size(), 10);
             std::string message = "could not serialize access due to concurrent update; the transaction was rolled back (" +
@@ -322,8 +385,46 @@ namespace QueryCompiler {
     }
 
     void rollbackTransaction(Database & db, const Transaction & transaction) {
+        {
+            TransactionLatch latch(db);
+            drop_branches(db, {db._branchMapping.at(transaction.snapshot)});
+            Wal::append(db, Wal::record(Wal::Rollback, {transaction.snapshot}));
+        }
+        Wal::awaitDurable();
+    }
+
+    void checkpoint(Database & db) {
+        if (db._wal == nullptr) throw std::runtime_error("CHECKPOINT needs a database in a data directory (sql -D, pgserver -D)");
         TransactionLatch latch(db);
-        drop_branches(db, {db._branchMapping.at(transaction.snapshot)});
+        db._wal->checkpoint(db);
+    }
+
+    /// A checkpoint once the log has grown beyond Wal::checkpointBytes and no transaction is open
+    static void checkpointIfLarge(Database & db) {
+        if (db._wal == nullptr || db._wal->size() < Wal::checkpointBytes) return;
+        TransactionLatch latch(db);
+        if (db._wal->size() < Wal::checkpointBytes) return;
+        for (auto & [id, branch] : db._branches) {
+            if (branch->transaction) return;
+        }
+        try {
+            db._wal->checkpoint(db);
+        } catch (const std::exception & e) {
+            std::cerr << "the checkpoint failed: " << e.what() << std::endl;
+        }
+    }
+
+    namespace checkpointStatement {
+        /// \returns Whether the statement is CHECKPOINT
+        static bool parse(const std::string & query) {
+            std::string word;
+            for (char c : query) {
+                if (std::isspace(static_cast<unsigned char>(c)) || c == ';') continue;
+                word.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+                if (word.size() > 10) return false;
+            }
+            return word == "checkpoint";
+        }
     }
 
     /// The times of the statement that runs on this thread (see Timing)
@@ -1213,13 +1314,17 @@ namespace QueryCompiler {
             settings::eagerConversion = (v != "lazy");
             return true;
         }
-        if (n != "enable_hashjoin" && n != "enable_mergejoin" && n != "enable_indexjoin") return false;
+        if (n != "enable_hashjoin" && n != "enable_mergejoin" && n != "enable_indexjoin" && n != "atomic_statements") return false;
         bool on;
         if (v == "on" || v == "true" || v == "1" || v == "default") on = true;
         else if (v == "off" || v == "false" || v == "0") on = false;
         else throw std::invalid_argument("parameter \"" + n + "\" requires a Boolean value");
         if (n == "enable_indexjoin") {
             Algebra::indexJoin() = on;
+            return true;
+        }
+        if (n == "atomic_statements") {
+            atomic_statements = on;
             return true;
         }
         (n == "enable_hashjoin" ? settings::hashJoin : settings::mergeJoin) = on;
@@ -1234,6 +1339,7 @@ namespace QueryCompiler {
         if (n == "enable_mergejoin") return settings::mergeJoin ? "on" : "off";
         if (n == "enable_indexjoin") return Algebra::indexJoin() ? "on" : "off";
         if (n == "alter_column_type") return settings::eagerConversion ? "eager" : "lazy";
+        if (n == "atomic_statements") return atomic_statements ? "on" : "off";
         return "";
     }
 
@@ -1241,7 +1347,7 @@ namespace QueryCompiler {
         timing::Statement clock;
         {
             // SET enable_hashjoin | enable_mergejoin | enable_indexjoin = on | off, alter_column_type = eager | lazy (pgserver handles SET itself)
-            static const std::regex set(R"(^\s*set\s+(?:session\s+)?(enable_hashjoin|enable_mergejoin|enable_indexjoin|alter_column_type)\s*(?:=|\s+to\s+)\s*('?\w+'?)\s*;?\s*$)", std::regex::icase);
+            static const std::regex set(R"(^\s*set\s+(?:session\s+)?(enable_hashjoin|enable_mergejoin|enable_indexjoin|alter_column_type|atomic_statements)\s*(?:=|\s+to\s+)\s*('?\w+'?)\s*;?\s*$)", std::regex::icase);
             std::smatch match;
             if (std::regex_match(query, match, set)) {
                 setSetting(match[1].str(), match[2].str());
@@ -1265,9 +1371,11 @@ namespace QueryCompiler {
             execute(query, db, "master", [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
             return clock.finish();
         }
+        Wal::StatementScope scope(query, "master");
         Lambdas::CompileAtInsert compileAtInsert(Lambdas::CompileAtInsert::stores(query));
         compileAndExecuteStatement(query, db, callbackFunction);
         compileAtInsert.finish();
+        if (Wal::StatementScope::current() == &scope) Wal::awaitDurable();
         return clock.finish();
     }
 
@@ -4030,34 +4138,67 @@ namespace QueryCompiler {
                             const std::function<void(const StatementResult &)> & described,
                             const Transaction * transaction) {
         timing::Statement clock;
-        Lambdas::CompileAtInsert compileAtInsert(Lambdas::CompileAtInsert::stores(query));
-        bool analyze = false, verbose = false;
-        std::string explained;
-        StatementResult result = explain::parse(query, analyze, verbose, explained)
-                ? executeExplain(explained, analyze, verbose, db, branch, sink, described, transaction)
-                : executeAny(query, db, branch, sink, described, transaction);
-        if (auto pending = std::exchange(followUps::pending, std::nullopt)) {
-            // under the latch of the catalog, as the statement changed it
-            auto underCatalog = [&](const std::function<void()> & f) {
-                if (!f) return;
-                std::unique_lock<std::mutex> serial;
-                std::unique_lock<SharedLatch> catalog;
-                if (latching == Latching::Serial) serial = std::unique_lock<std::mutex>(serialLatch);
-                else catalog = std::unique_lock<SharedLatch>(pending->db->_catalogLatch);
-                f();
-            };
-            try {
-                for (auto & statement : pending->statements) execute(statement, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
-                if (settings::eagerConversion && !pending->materialization.empty()) {
-                    execute(pending->materialization, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
-                }
-            } catch (...) {
-                underCatalog(pending->undo);
-                throw;
-            }
-            underCatalog(pending->done);
+        if (checkpointStatement::parse(query)) {
+            checkpoint(db);
+            StatementResult result;
+            result.tag = "CHECKPOINT";
+            if (clock.outer) result.timing = clock.finish();
+            return result;
         }
-        compileAtInsert.finish();
+        // the log records the statement as the latches end it; it is durable before the result is
+        Wal::StatementScope scope(query, branch);
+        const bool outermost = Wal::StatementScope::current() == &scope;
+        if (outermost) Wal::forgetPending(); // of statements of a transaction, which its commit awaits
+        StatementResult result;
+        try {
+            Lambdas::CompileAtInsert compileAtInsert(Lambdas::CompileAtInsert::stores(query));
+            bool analyze = false, verbose = false;
+            std::string explained;
+            result = explain::parse(query, analyze, verbose, explained)
+                    ? executeExplain(explained, analyze, verbose, db, branch, sink, described, transaction)
+                    : executeAny(query, db, branch, sink, described, transaction);
+            if (auto pending = std::exchange(followUps::pending, std::nullopt)) {
+                // under the latch of the catalog, as the statement changed it
+                auto underCatalog = [&](const std::function<void()> & f) {
+                    if (!f) return;
+                    std::unique_lock<std::mutex> serial;
+                    std::unique_lock<SharedLatch> catalog;
+                    if (latching == Latching::Serial) serial = std::unique_lock<std::mutex>(serialLatch);
+                    else catalog = std::unique_lock<SharedLatch>(pending->db->_catalogLatch);
+                    f();
+                };
+                try {
+                    // the record of the statement replays them
+                    Wal::StatementScope::Quiet quiet;
+                    for (auto & statement : pending->statements) execute(statement, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
+                    if (settings::eagerConversion && !pending->materialization.empty()) {
+                        execute(pending->materialization, *pending->db, branch, [](Native::Sql::SqlTuple *) { }, nullptr, nullptr);
+                    }
+                } catch (...) {
+                    Database & changed = *pending->db;
+                    underCatalog([&]() {
+                        if (pending->undo) pending->undo();
+                        Wal::append(changed, Wal::record(Wal::FollowUpFailed));
+                    });
+                    throw;
+                }
+                underCatalog(pending->done);
+            }
+            compileAtInsert.finish();
+        } catch (...) {
+            if (outermost) {
+                try {
+                    Wal::awaitDurable();
+                } catch (const std::exception & e) {
+                    std::cerr << e.what() << std::endl;
+                }
+            }
+            throw;
+        }
+        if (outermost && transaction == nullptr) {
+            Wal::awaitDurable();
+            checkpointIfLarge(db);
+        }
         if (clock.outer) result.timing = clock.finish();
         return result;
     }

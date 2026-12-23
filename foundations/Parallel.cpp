@@ -1,4 +1,5 @@
 #include "foundations/Parallel.hpp"
+#include "foundations/Journal.hpp"
 #if BUFFER_MANAGEMENT
 #include "foundations/BufferManager.hpp"
 #endif
@@ -37,7 +38,7 @@ public:
     /// Runs job(worker) on the calling thread (worker 0) and on up to workers - 1 threads of the pool
     /// (workers 1 ..); job returns once no morsel is left
     void run(size_t workers, const std::function<void(size_t)> & job) {
-        Job current{&job, workers};
+        Job current{&job, workers, Journal::current()};
         std::unique_lock<std::mutex> lock(_mutex);
         while (_threads.size() + 1 < workers) {
             _threads.emplace_back(&WorkerPool::loop, this);
@@ -56,6 +57,7 @@ private:
     struct Job {
         const std::function<void(size_t)> * function;
         size_t workers;
+        Journal * journal;      // of the statement, which records the writes of the workers too
         size_t joined = 1;      // worker numbers handed out; 0 is the calling thread
         size_t running = 0;     // threads of the pool inside function
         bool exhausted = false; // a worker has returned from function
@@ -80,7 +82,9 @@ private:
             const size_t worker = job->joined++;
             ++job->running;
             lock.unlock();
+            Journal * previous = Journal::exchange(job->journal);
             (*job->function)(worker);
+            Journal::exchange(previous);
             lock.lock();
             job->exhausted = true;
             if (--job->running == 0) _done.notify_all();

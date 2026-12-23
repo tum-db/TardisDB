@@ -305,6 +305,20 @@ void diff_branches(Table & table, branch_id_t a, branch_id_t b, std::vector<Diff
 
 void destroy_chain(VersionEntry * version_entry);
 
+/// Makes the rows, which the branch inserted, members of no branch, so that no reader sees them: the undo of their inserts (Journal); their tids stay taken
+void kill_rows(Table & table, branch_id_t branch, tid_t first, size_t count);
+
+/// Writes the values in place of the tuple, as they were before a write (Journal)
+void restore_in_place(Table & table, tid_t tid, Native::Sql::SqlTuple & tuple);
+
+/// The writes a log replays (Wal.hpp), without the checks and actions of keys, whose writes it holds as well. \returns The tid of the inserted tuple
+tid_t redo_insert(Table & table, branch_id_t branch, Native::Sql::SqlTuple & tuple);
+/// \p reader: of the branch, for the version the update replaces
+void redo_update(Table & table, branch_id_t branch, tid_t tid, Native::Sql::SqlTuple & tuple, const BranchReader & reader);
+void redo_delete(Table & table, branch_id_t branch, tid_t tid);
+/// Appends \p count rows that no branch contains, as kill_rows() leaves them
+void redo_dead_rows(Table & table, branch_id_t branch, size_t count);
+
 /// \returns A version with \p tuple_size bytes of tuple data of \p columns columns, counted by live_versions() (for snapshots)
 VersionedTupleStorage * allocate_version(size_t tuple_size, uint32_t columns);
 

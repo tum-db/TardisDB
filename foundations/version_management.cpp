@@ -16,6 +16,7 @@
 #include "codegen/LLVMCompat.hpp"
 #include "foundations/exceptions.hpp"
 #include "foundations/ForeignKeys.hpp"
+#include "foundations/Journal.hpp"
 #include "foundations/PrimaryKeys.hpp"
 #include "sql/SqlTuple.hpp"
 #include "utils/general.hpp"
@@ -105,14 +106,16 @@ static void record_write(Table & table, branch_id_t branch, tid_t tid, bool dele
     if (ident >= table._writes.size() || ident >= table._deleted.size()) {
         throw std::logic_error("the write lists of identifier " + std::to_string(ident) + " do not exist");
     }
+    Journal * journal = Journal::of(table);
+    if (journal != nullptr) journal->listing(table, ident);
     auto & tids = table._writes[ident];
     if (tids.empty() || tids.back() != tid) {
         tids.push_back(tid);
     }
     if (deleted) {
-        table._deleted[ident].insert(tid);
+        if (table._deleted[ident].insert(tid).second && journal != nullptr) journal->unlisted(table, ident, tid, false);
     } else {
-        table._deleted[ident].erase(tid);
+        if (table._deleted[ident].erase(tid) > 0 && journal != nullptr) journal->unlisted(table, ident, tid, true);
     }
 }
 
@@ -194,6 +197,7 @@ tid_t insert_tuple(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & 
     const tid_t tid = append_tuple(table, branch, [&](size_t column, void * ptr) {
         if (column < tuple.values.size()) tuple.values[column]->store(ptr);
     });
+    if (Journal * journal = Journal::of(table)) journal->inserted(table, branch, tid, tuple);
     index_tuple(table, branch, tid, tuple);
     record_write(table, branch, tid);
     // statements that start from now on scan the tuple
@@ -259,6 +263,36 @@ void insert_raw_tuples(Table & table, branch_id_t branch, const uint8_t * rows, 
 tid_t insert_tuple_with_branchId(Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx, branch_id_t branchId) {
     ctx.executionContext.branchId = branchId;
     return insert_tuple(tuple,table,ctx);
+}
+
+void kill_rows(Table & table, branch_id_t branch, tid_t first, size_t count) {
+    for (tid_t tid = first; tid < first + count; ++tid) table.getMembership().forget(tid, branch);
+    std::lock_guard<std::mutex> lock(table._scanLatch);
+    auto versions = table._versionMaps.find(branch);
+    if (versions == table._versionMaps.end()) return;
+    for (tid_t tid = first; tid < first + count && tid < versions->second.size(); ++tid) {
+        __atomic_store_n(&versions->second[tid], uintptr_t(1), __ATOMIC_RELAXED);
+    }
+}
+
+tid_t redo_insert(Table & table, branch_id_t branch, Native::Sql::SqlTuple & tuple) {
+    const tid_t tid = append_tuple(table, branch, [&](size_t column, void * ptr) {
+        if (column < tuple.values.size()) tuple.values[column]->store(ptr);
+    });
+    index_tuple(table, branch, tid, tuple);
+    record_write(table, branch, tid);
+    table.publishRows();
+    return tid;
+}
+
+void redo_dead_rows(Table & table, branch_id_t branch, size_t count) {
+    if (count == 0) return;
+    const tid_t first = table._version_mgmt_column.size();
+    for (size_t i = 0; i < count; ++i) {
+        append_tuple(table, branch, [&](size_t column, void * ptr) { std::memset(ptr, 0, table.getColumn(column).getElementSize()); });
+    }
+    table.publishRows();
+    kill_rows(table, branch, first, count);
 }
 
 VersionEntry * get_version_entry(tid_t tid, Table & table) {
@@ -387,11 +421,15 @@ static void write_in_place(tid_t tid, Native::Sql::SqlTuple & tuple, Table & tab
     const branch_id_t branch = master_branch_id;
     Database & db = table.getDatabase();
     auto version_entry = get_version_entry(tid, table);
+    Journal * journal = Journal::of(table);
     if (overwrite_own_versions && version_entry->ident == db.getIdent(branch)) {
         // written under the current identifier, which has no descendants: no other branch sees it
+        const size_t saved = journal != nullptr ? journal->save(table, tid) : 0;
         update_master(tid, tuple, table);
+        if (journal != nullptr) journal->wroteInPlace(table, branch, tid, Journal::Source::Columns, nullptr, saved, tuple);
     } else if (table._inPlaceWrites != nullptr) {
         defer_in_place_write(tid, tuple, table, *table._inPlaceWrites);
+        if (journal != nullptr) journal->wroteDeferred(table, tid, tuple);
     } else {
         auto old_tuple = get_current_master(tid, table);
 
@@ -434,6 +472,7 @@ static void write_in_place(tid_t tid, Native::Sql::SqlTuple & tuple, Table & tab
 
         // new master
         update_master(tid, tuple, table);
+        if (journal != nullptr) journal->wroteInPlace(table, branch, tid, Journal::Source::Version, storage, 0, tuple);
     }
     index_tuple(table, branch, tid, tuple);
     record_write(table, branch, tid);
@@ -447,15 +486,24 @@ static void prepend_version(tid_t tid, branch_id_t branch, Native::Sql::SqlTuple
     if (predecessor != nullptr && has_index(table, branch)) previous = load_version(tid, table, predecessor);
     auto version_entry = get_version_entry(tid, table);
     const ident_t ident = db.getIdent(branch);
+    Journal * journal = Journal::of(table);
     if (overwrite_own_versions && predecessor == version_entry && version_entry->ident == ident) {
         // the branch inserted the tuple under its current identifier, which no other branch sees
+        const size_t saved = journal != nullptr ? journal->save(table, tid) : 0;
         update_master(tid, tuple, table);
+        if (journal != nullptr) journal->wroteInPlace(table, branch, tid, Journal::Source::Columns, nullptr, saved, tuple);
     } else if (overwrite_own_versions && predecessor != nullptr && predecessor != version_entry &&
                static_cast<const VersionedTupleStorage *>(predecessor)->ident == ident &&
                static_cast<const VersionedTupleStorage *>(predecessor)->columns == table.getColumnCount()) {
         // (a version written before a column was added is too small)
-        tuple.store(get_tuple_ptr(const_cast<VersionedTupleStorage *>(static_cast<const VersionedTupleStorage *>(predecessor))));
+        auto own = const_cast<VersionedTupleStorage *>(static_cast<const VersionedTupleStorage *>(predecessor));
+        const size_t size = tuple.getSize();
+        const size_t saved = journal != nullptr ? journal->saveBytes(get_tuple_ptr(own), size) : 0;
+        tuple.store(get_tuple_ptr(own));
+        if (journal != nullptr) journal->wroteVersion(table, branch, tid, own, Journal::Source::Bytes, nullptr, saved, tuple);
     } else {
+        // the values the branch saw, which main may overwrite in place meanwhile
+        const size_t saved = (journal != nullptr && predecessor == version_entry) ? journal->save(table, tid) : 0;
         auto storage = create_chain_element(table, tuple.getSize());
 
         // branch visibility (branch_visibility is not maintained: no visibility test reads it, and
@@ -487,9 +535,36 @@ static void prepend_version(tid_t tid, branch_id_t branch, Native::Sql::SqlTuple
         if (!is_marked_as_dangling_tid(tid)) {
             store_head(table, tid, nullptr);
         }
+        if (journal != nullptr) {
+            if (predecessor == version_entry) {
+                journal->wroteVersion(table, branch, tid, storage, Journal::Source::Columns, nullptr, saved, tuple);
+            } else {
+                journal->wroteVersion(table, branch, tid, storage, Journal::Source::Version,
+                                      static_cast<const VersionedTupleStorage *>(predecessor), 0, tuple);
+            }
+        }
     }
     index_tuple(table, branch, tid, tuple, previous.get());
     record_write(table, branch, tid);
+}
+
+void restore_in_place(Table & table, tid_t tid, Native::Sql::SqlTuple & tuple) {
+    update_master(tid, tuple, table);
+}
+
+void redo_update(Table & table, branch_id_t branch, tid_t tid, Native::Sql::SqlTuple & tuple, const BranchReader & reader) {
+    if (branch == master_branch_id) {
+        write_in_place(tid, tuple, table);
+        return;
+    }
+    const void * predecessor = reader.visible(get_version_entry(tid, table));
+    if (predecessor == nullptr) throw std::runtime_error("the log updates a tuple the branch does not see");
+    prepend_version(tid, branch, tuple, table, predecessor);
+}
+
+void redo_delete(Table & table, branch_id_t branch, tid_t tid) {
+    table.removeRowForBranch(tid, branch);
+    record_write(table, branch, tid, true);
 }
 
 void update_tuple(tid_t tid, Native::Sql::SqlTuple & tuple, Table & table, QueryContext & ctx) {
@@ -526,7 +601,10 @@ void delete_tuple(tid_t tid, Table & table, QueryContext & ctx) {
     std::unique_ptr<Native::Sql::SqlTuple> old;
     if (!table._referencedBy.empty()) old = ForeignKeys::checkDelete(table, branch, tid);
 
+    Journal * journal = Journal::of(table);
+    const bool member = journal != nullptr && table.getMembership().contains(tid, branch);
     table.removeRowForBranch(tid,branch);
+    if (journal != nullptr) journal->deleted(table, branch, tid, member);
     record_write(table, branch, tid, true);
     if (old) ForeignKeys::afterDelete(table, branch, tid, *old, ctx);
 }
