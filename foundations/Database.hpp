@@ -38,6 +38,9 @@ constexpr ident_t invalid_ident = std::numeric_limits<ident_t>::max();
 inline uint64_t lineage_stamp(uint32_t branch, uint32_t creation_ts) { return (uint64_t(branch) << 32) | creation_ts; }
 constexpr uint64_t invalid_stamp = std::numeric_limits<uint64_t>::max();
 
+/// the name of the hidden column of a table's tuple ids, which no column of SQL may take
+constexpr const char * tidColumnName = "tid";
+
 using tid_t = size_t;
 using cg_tid_t = cg_size_t;
 constexpr tid_t invalid_tid = std::numeric_limits<tid_t>::max();

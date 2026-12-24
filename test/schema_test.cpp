@@ -103,6 +103,29 @@ namespace {
         EXPECT_EQ(scan("select * from t version b;"), Rows({"(1, 10, 100)", "(2, 20, 200)", "(3, 30, 300)"}));
     }
 
+    TEST_F(SchemaTest, TidIsReserved) {
+        // the hidden column of the tuple ids, as PostgreSQL keeps ctid for itself
+        auto message = [&](const std::string & sql) {
+            try {
+                exec(sql);
+            } catch (const std::exception & e) {
+                return std::string(e.what());
+            }
+            return std::string();
+        };
+        const std::string conflict = "column name \"tid\" conflicts with a system column name";
+        EXPECT_EQ(message("create table r ( id integer not null, tid integer );"), conflict);
+        createTable();
+        exec("create branch b from master;");
+        EXPECT_EQ(message("alter table t version b add column tid integer default 0;"), conflict);
+        EXPECT_EQ(message("alter table t add column tid integer;"), conflict);
+        // names keep their case, so TID is another column
+        exec("create table r ( id integer not null, tidy integer, TID integer );");
+        exec("insert into r values (1, 2, 3);");
+        exec("update r set tidy = tidy + 1, TID = TID + 1;");
+        EXPECT_EQ(scan("select * from r;"), Rows({"(1, 3, 4)"}));
+    }
+
     TEST_F(SchemaTest, WritesOfTheBranch) {
         createTable();
         exec("create branch b from master;");

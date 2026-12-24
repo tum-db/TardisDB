@@ -219,6 +219,7 @@ namespace semanticalAnalysis {
             });
             analyser.analyse(tardisParser::SQLParser::parseExpression(conversionOf(*stmt)));
         } else if (stmt->add) {
+            if (column.name == tidColumnName) throw semantic_sql_error("column name \"" + column.name + "\" conflicts with a system column name");
             if (table->findColumn(column.name, branch) != nullptr)
                 throw semantic_sql_error("column '" + column.name + "' already exists in branch '" + stmt->relation.version + "'");
             if (!isColumnType(column.type)) throw semantic_sql_error("type '" + column.type + "' does not exist");

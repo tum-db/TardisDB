@@ -241,7 +241,7 @@ namespace {
     }
 
     TEST_F(PrimaryKeyTest, ForeignKeysUseTheIndex) {
-        exec("CREATE TABLE c ( id integer, tid integer REFERENCES t );");
+        exec("CREATE TABLE c ( id integer, ref integer REFERENCES t );");
         exec("INSERT INTO c VALUES (10, 1), (11, 2);");
         EXPECT_THROW(exec("INSERT INTO c VALUES (12, 9);"), ForeignKeys::Violation);
         // the references were looked up in the index of the primary key, without a map of all versions of t

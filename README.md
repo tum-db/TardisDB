@@ -207,7 +207,7 @@ keeps them, for comparisons), and a data directory makes the database durable ([
 place of the old one in the branch; versions without its value convert the old one on read, and `SET
 alter_column_type = eager` (the default) or `lazy` decides whether the statement rewrites them
 (`test/alter_type_test.cpp`). Strings cast explicitly to numbers, dates and the other types, and the string
-functions of PostgreSQL (`split_part`, `substr`, `replace`, `||`, ...) are there (`test/string_test.cpp`). Columns declared without `NOT NULL` take `NULL` values in
+functions of PostgreSQL (`split_part`, `substr`, `replace`, `||`, ...) are there (`test/string_test.cpp`). No column may be named `tid`, the hidden column of the tuple ids (as `ctid` in PostgreSQL). Columns declared without `NOT NULL` take `NULL` values in
 every branch: `WHERE` has SQL's three-valued logic, aggregates skip `NULL`s, and `MERGE` and `DIFF`
 treat two `NULL`s as equal (`test/null_test.cpp`). Columns may be arrays of PostgreSQL (`integer[]`,
 `text[]`, ... of any number of dimensions, with their functions and operators) and of type
@@ -420,15 +420,19 @@ python3 benchmark/branch-native/web/server.py [--snapshot FILE] [--port 8080]
 and open http://127.0.0.1:8080/. The script starts `build/pgserver` (on port 55432; `--connect
 --pg-port P` uses a running one instead) and relays the statements of the page to it; each browser tab
 is a session of its own. It listens on 127.0.0.1 only, since the page starts processes: from another
-machine, forward the port (`ssh -L 8080:127.0.0.1:8080 host`).
+machine, forward the port (`ssh -L 8080:127.0.0.1:8080 host`). Behind a reverse proxy, `--public-host NAME` also
+answers the requests for that host name, to browsers that opened the page once with `?token=T` (`--token T`, or the
+random one it prints), which they keep as a cookie; the page may live below a path (`location /tdb/ { proxy_pass
+http://127.0.0.1:8080/; proxy_set_header Host $host; }`). The button at the top right switches between light and dark mode.
 
 **Branches & SQL.** The graph shows every branch in a lane, beside the branch it was forked from, and
-the merges as dashed arrows from source to target. The bubbles write SQL into the editor, which runs
-it with `Run` (all statements, or the selection), `Ctrl+Enter` (the statement at the cursor) or
-`Ctrl+Shift+Enter` (all). The editor highlights keywords, types, functions, strings, numbers and
-comments, the known tables, and the branches where the syntax takes one (after `VERSION`, `BRANCH`,
+the merges as dashed arrows from source to target. Beside it are the SQL and, below it, the output: the result of one
+statement at a time, with arrows to the earlier ones. The statement that runs next is highlighted: `Step` or `Shift+Enter`
+runs it and goes to the next, `Ctrl+Enter` runs it and stays (both the selection, if there is one), and `Run all` or
+`Ctrl+Shift+Enter` runs all statements from the top, up to the first error. The SQL outlives a reload of the page. The editor highlights keywords, types,
+functions, strings, numbers and comments, the known tables, and the branches where the syntax takes one (after `VERSION`, `BRANCH`,
 `MERGE ... INTO`, `CREATE BRANCH ... FROM`, `SET branch =`); after an error it underlines the token the
-message names:
+message names. The bubbles write SQL at the cursor:
 
 | Gesture | Writes |
 |---|---|
@@ -437,7 +441,8 @@ message names:
 | ctrl+drag from one bubble to another, or ctrl+hover and click | `MERGE BRANCH a INTO b ON CONFLICT KEEP SOURCE;` (or `KEEP TARGET`, or none, as chosen above the graph) |
 | right-click | `SET branch`, `CREATE BRANCH ... FROM`, merge into the parent, `DROP BRANCH` |
 
-The gestures only write the statements; nothing changes before they run.
+The gestures only write the statements, except for the entries of the right-click menu marked `(run)`. **Examples** adds
+a script (branches, merges, schema changes, transactions, keys, lambdas), whose tables and branches get a number if their names are taken.
 
 **Benchmarks.** Starts `branchBench` in a mode with its flags (smaller defaults than the paper's, on
 `taskset` cores if given) or phases of `run.sh` (natively, or in the container), one at a time, follows

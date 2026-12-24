@@ -9,6 +9,7 @@ through ssh -L instead of binding it to a public address.
 Usage: benchmark/branch-native/web/server.py [--port 8080] [--snapshot FILE] [--connect] [--pg-port 55432] ...
 """
 import argparse, ctypes, datetime, json, mimetypes, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
 
@@ -356,6 +357,8 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "TardisDB-web"
     db: Database = None
     jobs: Jobs = None
+    public_host: str = None
+    token: str = None
 
     def log_message(self, fmt, *args):
         pass
@@ -372,13 +375,35 @@ class Handler(BaseHTTPRequestHandler):
     def allowed(self):
         # only pages of this host: the Host header defeats DNS rebinding, the header X-TardisDB requests of other sites
         host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
-        if host not in ("127.0.0.1", "localhost", "[::1]"):
-            self.send(403, {"error": "use http://127.0.0.1 or http://localhost"})
+        if host in ("127.0.0.1", "localhost", "[::1]"):
+            pass
+        elif self.public_host and host == self.public_host:
+            if not self.authorized():
+                return False
+        else:
+            self.send(403, {"error": "use http://127.0.0.1 or http://localhost (or the host of --public-host)"})
             return False
         if self.command == "POST" and self.headers.get("X-TardisDB") != "1":
             self.send(403, {"error": "missing header X-TardisDB"})
             return False
         return True
+
+    def authorized(self):
+        # behind a reverse proxy, anyone may reach the page: only browsers that opened the link with the token, which it keeps as a cookie
+        cookies = SimpleCookie(self.headers.get("Cookie") or "")
+        if "tardisdb_token" in cookies and secrets.compare_digest(cookies["tardisdb_token"].value, self.token):
+            return True
+        token = parse_qs(urlparse(self.path).query).get("token", [""])[0]
+        if self.command == "GET" and token and secrets.compare_digest(token, self.token):
+            secure = "; Secure" if self.headers.get("X-Forwarded-Proto") == "https" else ""
+            self.send_response(303)
+            self.send_header("Set-Cookie", f"tardisdb_token={self.token}; HttpOnly; SameSite=Strict{secure}")
+            self.send_header("Location", "./")  # the page without the token in the address
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return False
+        self.send(403, {"error": "open the link with the token that server.py printed"})
+        return False
 
     def do_GET(self):
         if not self.allowed():
@@ -457,6 +482,8 @@ def main():
     parser.add_argument("--pg-cores", help="cores of pgserver (taskset), away from those of the benchmarks")
     parser.add_argument("--build", action="append", default=[], metavar="NAME=DIR",
                         help="a build directory with branchBench (default: build=build)")
+    parser.add_argument("--public-host", metavar="NAME", help="also serve the requests a reverse proxy forwards for this host name, to browsers with the token")
+    parser.add_argument("--token", help="the token of --public-host (default: a random one, printed)")
     parser.add_argument("--runs", default=os.path.join(REPO, "results-web"), help="output directory of the runs")
     args = parser.parse_args()
     args.builds = dict(b.split("=", 1) for b in args.build) or {"build": os.path.join(REPO, "build")}
@@ -467,6 +494,9 @@ def main():
     httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     httpd.daemon_threads = True
     print(f"TardisDB web interface on http://127.0.0.1:{args.port}/ (pgserver on {args.pg_host}:{args.pg_port})", flush=True)
+    if args.public_host:
+        Handler.public_host, Handler.token = args.public_host, args.token or secrets.token_urlsafe(24)
+        print(f"for {args.public_host}: open the page with ?token={Handler.token}", flush=True)
     signal.signal(signal.SIGTERM, lambda *_: (_ for _ in ()).throw(KeyboardInterrupt()))
     try:
         httpd.serve_forever()

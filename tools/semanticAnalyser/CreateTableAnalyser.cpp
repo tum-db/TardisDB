@@ -23,6 +23,7 @@ namespace semanticalAnalysis {
         }
         std::vector<std::string> definedColumnNames;
         for (auto &column : stmt->columns) {
+            if (column.name == tidColumnName) throw semantic_sql_error("column name \"" + column.name + "\" conflicts with a system column name");
             if (std::find(definedColumnNames.begin(),definedColumnNames.end(),column.name) != definedColumnNames.end())
                 throw semantic_sql_error("column '" + column.name + "' already exists");
             definedColumnNames.push_back(column.name);

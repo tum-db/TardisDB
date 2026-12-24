@@ -642,7 +642,7 @@ Table::Table(Database & db) : _db(db) {
 
     //Create TID column information
     _tidColumn = std::make_unique<ColumnInformation>();
-    _tidColumn->columnName = "tid";
+    _tidColumn->columnName = tidColumnName;
     _tidColumn->type = Sql::getLongIntegerTy(false);
 
     createBranch(master_branch_id, invalid_branch_id);

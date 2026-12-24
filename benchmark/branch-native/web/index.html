@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>TardisDB</title>
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<script>document.documentElement.dataset.theme = localStorage.tardisTheme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");</script>
 <style>
 :root {
   color-scheme: light;
@@ -17,18 +18,16 @@
   --hl-keyword: #1c5cab; --hl-type: #5a48c9; --hl-function: #8a5300; --hl-string: #a8361a; --hl-number: #00744d;
   --hl-comment: #7a7872; --hl-table: #0d366b; --hl-branch: #b84a00; --hl-operator: #52514e;
 }
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #222220;
-    --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
-    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.12);
-    --accent: #3987e5; --accent-soft: rgba(57,135,229,0.18);
-    --merge: #d95926; --diff: #9085e9; --critical: #e66767; --good: #0ca30c;
-    --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
-    --hl-keyword: #6da7ec; --hl-type: #a49bf0; --hl-function: #e3b45f; --hl-string: #f08a62; --hl-number: #43c595;
-    --hl-comment: #8f8d86; --hl-table: #9ec5f4; --hl-branch: #f4a259; --hl-operator: #c3c2b7;
-  }
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --surface-0: #121211; --surface-1: #1a1a19; --surface-2: #222220;
+  --text-primary: #f0efec; --text-secondary: #c3c2b7; --text-muted: #898781;
+  --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,0.12);
+  --accent: #3987e5; --accent-soft: rgba(57,135,229,0.18);
+  --merge: #d95926; --diff: #9085e9; --critical: #e66767; --good: #0ca30c;
+  --s1: #3987e5; --s2: #d95926; --s3: #199e70; --s4: #c98500; --s5: #d55181; --s6: #0ca30c; --s7: #9085e9; --s8: #e66767;
+  --hl-keyword: #6da7ec; --hl-type: #a49bf0; --hl-function: #e3b45f; --hl-string: #f08a62; --hl-number: #43c595;
+  --hl-comment: #8f8d86; --hl-table: #9ec5f4; --hl-branch: #f4a259; --hl-operator: #c3c2b7;
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; height: 100%; }
@@ -38,12 +37,14 @@ header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; borde
 header h1 { font-size: 16px; margin: 0; font-weight: 600; }
 nav button { background: none; border: none; padding: 6px 12px; border-radius: 6px; color: var(--text-secondary); cursor: pointer; font: inherit; }
 nav button.active { background: var(--accent-soft); color: var(--text-primary); font-weight: 600; }
+#examples { width: 8.5em; }
+#theme { padding: 4px 9px; font-size: 15px; line-height: 1; }
 #status { margin-left: auto; color: var(--text-secondary); font-size: 13px; }
 #status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--good); margin-right: 6px; }
 #status.down .dot { background: var(--critical); }
 #banner { display: none; padding: 6px 16px; background: var(--accent-soft); color: var(--text-primary); font-size: 13px; border-bottom: 1px solid var(--border); }
 main { flex: 1; min-height: 0; display: flex; }
-.tab { display: none; flex: 1; min-height: 0; gap: 12px; padding: 12px; }
+.tab { display: none; flex: 1; min-width: 0; min-height: 0; gap: 12px; padding: 12px; }
 .tab.active { display: flex; }
 .panel { background: var(--surface-1); border: 1px solid var(--border); border-radius: 8px; display: flex; flex-direction: column; min-height: 0; min-width: 0; }
 .panel > .bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--border); }
@@ -89,15 +90,22 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-wid
 #menu .title:hover { background: none; }
 
 /* SQL */
-#sqlPanel { flex: 1; }
+#sqlPanel { flex: 1; container-type: inline-size; }
+#sqlPanel .bar .hint { flex: 1; white-space: nowrap; }
+@container (max-width: 680px) { #sqlPanel .bar .hint { visibility: hidden; flex: 1 1 0; width: 0; overflow: hidden; } }
+#message { display: none; align-items: center; gap: 10px; padding: 5px 12px; background: var(--accent-soft); border-bottom: 1px solid var(--border); font-size: 13px; }
 /* the editor: a transparent textarea over the highlighted copy of its text, both with the same metrics */
-#editorWrap { position: relative; flex: none; border-bottom: 1px solid var(--border); background: var(--surface-2); }
-#editor, #highlight { margin: 0; padding: 10px; border: none; font: 13px/1.5 var(--mono); tab-size: 4;
+#editorWrap { position: relative; flex: 0 0 55%; min-height: 80px; background: var(--surface-2); }
+#editor, #highlight { margin: 0; padding: 10px 10px 10px 16px; border: none; font: 13px/1.5 var(--mono); tab-size: 4;
               white-space: pre-wrap; overflow-wrap: break-word; word-break: normal; overflow-y: scroll; letter-spacing: normal; }
-#editor { position: relative; display: block; width: 100%; height: 260px; min-height: 80px; resize: vertical; background: transparent; color: transparent; caret-color: var(--text-primary); outline: none; z-index: 1; }
+#editor { position: relative; display: block; width: 100%; height: 100%; resize: none; background: transparent; color: transparent; caret-color: var(--text-primary); outline: none; z-index: 1; }
 #editor::placeholder { color: var(--text-muted); }
 #editor::selection { background: var(--accent-soft); color: transparent; }
 #highlight { position: absolute; inset: 0; color: var(--text-primary); pointer-events: none; overflow-y: scroll; scrollbar-color: transparent transparent; }
+/* the statement that runs next */
+#current { position: absolute; left: 0; right: 0; background: var(--accent-soft); border-left: 3px solid var(--accent); }
+#current.failed { border-color: var(--critical); }
+#highlight .text { position: relative; }
 #highlight .kw { color: var(--hl-keyword); }
 #highlight .ty { color: var(--hl-type); }
 #highlight .fn { color: var(--hl-function); }
@@ -108,16 +116,22 @@ kbd { font: 11px var(--mono); border: 1px solid var(--border); border-bottom-wid
 #highlight .br { color: var(--hl-branch); }
 #highlight .op { color: var(--hl-operator); }
 #highlight .err { text-decoration: underline wavy var(--critical); text-underline-offset: 3px; }
-#results { flex: 1; overflow: auto; padding: 8px 10px; }
-.result { margin-bottom: 14px; }
-.result .meta { color: var(--text-secondary); font-size: 12px; margin-bottom: 4px; font-family: var(--mono); }
-.result .error { color: var(--critical); font-family: var(--mono); font-size: 13px; white-space: pre-wrap; }
-.result .notice { color: var(--text-secondary); font-family: var(--mono); font-size: 12px; }
+#splitter { flex: none; height: 7px; cursor: row-resize; background: var(--surface-1); border: solid var(--border); border-width: 1px 0; touch-action: none; }
+#splitter:hover { background: var(--accent-soft); }
+#outputBar { flex: none; display: flex; align-items: center; gap: 8px; padding: 6px 10px; border-bottom: 1px solid var(--border); min-height: 37px; }
+#outputBar h2 { font-size: 13px; margin: 0 6px 0 0; font-weight: 600; }
+#outputSql { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: 12px var(--mono); color: var(--text-secondary); }
+#outputBar .btn { padding: 1px 8px; }
+#results { flex: 1; min-height: 0; overflow: auto; }
+#results .text { padding: 10px 14px; font-size: 13px; }
+#results .done::before { content: "\2713  "; color: var(--good); }
+#results .error { color: var(--critical); font-family: var(--mono); white-space: pre-wrap; }
+#results .notice, #results .empty { color: var(--text-secondary); }
 table.grid { border-collapse: collapse; font: 12px/1.4 var(--mono); }
 table.grid th { position: sticky; top: 0; background: var(--surface-1); text-align: left; font-weight: 600; color: var(--text-secondary);
-                border-bottom: 1px solid var(--axis); padding: 3px 10px 3px 0; white-space: nowrap; }
-table.grid td { border-bottom: 1px solid var(--grid); padding: 2px 10px 2px 0; white-space: pre; max-width: 60ch; overflow: hidden; text-overflow: ellipsis; }
-table.grid td.num { text-align: right; }
+                border-bottom: 1px solid var(--axis); padding: 5px 14px; white-space: nowrap; }
+table.grid td { border-bottom: 1px solid var(--grid); padding: 3px 14px; white-space: pre; max-width: 60ch; overflow: hidden; text-overflow: ellipsis; }
+table.grid td.num, table.grid th.num { text-align: right; }
 table.grid td.null { color: var(--text-muted); font-style: italic; }
 
 /* benchmarks */
@@ -213,6 +227,7 @@ table.grid td.null { color: var(--text-muted); font-style: italic; }
   <h1>TardisDB</h1>
   <nav><button data-tab="sqlTab" class="active">Branches &amp; SQL</button><button data-tab="benchTab">Benchmarks</button></nav>
   <div id="status"><span class="dot"></span><span id="statusText">connecting…</span></div>
+  <button class="btn" id="theme"></button>
 </header>
 <div id="banner"></div>
 <main>
@@ -247,17 +262,23 @@ table.grid td.null { color: var(--text-muted); font-style: italic; }
     <div class="panel" id="sqlPanel">
       <div class="bar">
         <h2>SQL</h2>
-        <button class="btn primary" id="run" title="Ctrl+Shift+Enter">Run</button>
-        <span class="hint"><kbd>ctrl</kbd>+<kbd>enter</kbd> statement · <kbd>ctrl</kbd>+<kbd>shift</kbd>+<kbd>enter</kbd> all</span>
-        <span style="flex:1"></span>
+        <button class="btn primary" id="run" title="Run the highlighted statement and go to the next (Shift+Enter)">&#9654; Step</button>
+        <button class="btn" id="runAll" title="Run all statements from the top, up to the first error (Ctrl+Shift+Enter)">Run all</button>
+        <span class="hint"><kbd>shift</kbd>+<kbd>enter</kbd> run, next · <kbd>ctrl</kbd>+<kbd>enter</kbd> run</span>
+        <select id="examples" title="Add an example below the statements"><option value="">Examples…</option></select>
         <button class="btn" id="clear">Clear</button>
         <button class="btn" id="newSession" title="Close the connection: a new session on main, no open transaction">New session</button>
       </div>
+      <div id="message"></div>
       <div id="editorWrap"><pre id="highlight" aria-hidden="true"></pre><textarea id="editor" spellcheck="false" placeholder="CREATE TABLE t ( a integer NOT NULL, b integer );
 INSERT INTO t VALUES (1, 10), (2, 20);
 CREATE BRANCH dev FROM main;
 UPDATE t VERSION dev SET b = 99 WHERE a = 1;
--- then click a branch, shift+click another, ctrl+drag one onto another"></textarea></div>
+-- then click a branch, shift+click another, ctrl+drag one onto another
+-- more: Examples, above"></textarea></div>
+      <div id="splitter" title="Drag to resize"></div>
+      <div id="outputBar"><h2>Output</h2><span id="outputSql"></span><span class="hint" id="outputInfo" style="flex:none"></span>
+        <button class="btn" id="older" title="Previous result">&#8249;</button><button class="btn" id="newer" title="Next result">&#8250;</button></div>
       <div id="results"></div>
     </div>
   </div>
@@ -362,9 +383,24 @@ const el = (tag, attrs = {}, parent) => {
   return e;
 };
 
+// the theme: light or dark as the button chose (kept in the browser), else as the system's setting
+function showTheme() {
+  const dark = document.documentElement.dataset.theme === "dark";
+  $("theme").textContent = dark ? "\u2600" : "\u263E";
+  $("theme").title = dark ? "Light mode" : "Dark mode";
+}
+$("theme").onclick = () => {
+  document.documentElement.dataset.theme = localStorage.tardisTheme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  showTheme();
+};
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", e => {
+  if (!localStorage.tardisTheme) { document.documentElement.dataset.theme = e.matches ? "dark" : "light"; showTheme(); }
+});
+showTheme();
+
 async function api(path, body) {
   const options = body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json", "X-TardisDB": "1" }, body: JSON.stringify(body) };
-  const response = await fetch(path, options);
+  const response = await fetch(path.replace(/^\//, ""), options); // relative: the page may live below a path of a reverse proxy
   if (!response.ok) {
     let message = response.statusText;
     try { message = (await response.json()).error; } catch (e) { }
@@ -636,11 +672,32 @@ function highlight(text, errorAt) {
 }
 let errorAt = null; // the offset of the last error, underlined until the text changes
 function paint() {
-  $("highlight").replaceChildren(highlight(editor.value, errorAt));
-  $("highlight").scrollTop = editor.scrollTop;
+  const pre = $("highlight"), text = el("div", { cls: "text" });
+  text.append(highlight(editor.value, errorAt));
+  pre.replaceChildren(text);
+  // a band behind the statement that Step runs
+  const s = nextStatement();
+  if (s) {
+    const range = document.createRange(), walk = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+    let at = 0, node, open = false;
+    while ((node = walk.nextNode())) {
+      const end = at + node.length;
+      if (!open && s[0] < end) { range.setStart(node, s[0] - at); open = true; }
+      if (s[1] <= end) { range.setEnd(node, s[1] - at); break; }
+      at = end;
+    }
+    const box = range.getBoundingClientRect(), outer = text.getBoundingClientRect();
+    const band = el("div", { id: "current", cls: errorAt != null ? "failed" : "" });
+    band.style.top = box.top - outer.top + 10 - 3 + "px"; band.style.height = box.height + 6 + "px"; // 10: the padding of the text
+    pre.prepend(band);
+  }
+  pre.scrollTop = editor.scrollTop;
+  sessionStorage.tardisSql = editor.value; // outlives a reload of the page, as its session does
 }
 editor.addEventListener("scroll", () => { $("highlight").scrollTop = editor.scrollTop; });
 editor.addEventListener("input", () => { errorAt = null; paint(); });
+document.addEventListener("selectionchange", () => { if (document.activeElement === editor) paint(); });
+new ResizeObserver(() => paint()).observe(editor);
 let lastFragment = null; // the FROM clause of the last click, which the next click replaces
 
 function insertFrom(branch) {
@@ -654,7 +711,7 @@ function insertFrom(branch) {
   } else if (start === end) {
     // the statement of the cursor reads a table: set its branch, of the table chosen above if it reads that one
     const s = currentStatement();
-    if (s && start >= s[0] && start <= s[1]) {
+    if (s && text.slice(s[0], start).trim() && start <= s[1]) {
       const re = /\b(FROM|JOIN|,)(\s+)("(?:[^"]|"")*"|\w+)(\s+VERSION\s+(?:"(?:[^"]|"")*"|\w+))?/gi, part = text.slice(s[0], s[1]);
       const name = id => id.startsWith('"') ? id.slice(1, -1).replace(/""/g, '"') : id.toLowerCase();
       const found = [...part.matchAll(re)].filter(m => graph.tables.includes(name(m[3])));
@@ -695,14 +752,16 @@ function diff(branch) {
   document.querySelectorAll("#nodes .node").forEach(g => g.classList.toggle("diffpeer", g.dataset.name === branch));
 }
 
-// a statement on a line of its own, after the line of the cursor; the cursor behind it
+// a statement on lines of its own: before the statement at whose start the cursor is, else after that of the cursor; the cursor behind it
 function insertStatement(sql) {
-  const text = editor.value;
-  let at = text.indexOf("\n", editor.selectionEnd);
-  if (at < 0) at = text.length;
-  const pre = text.slice(0, at).trim() ? "\n" : "";
-  editor.setRangeText(pre + sql, at, at, "end");
-  lastFragment = null;
+  const text = editor.value, cursor = editor.selectionEnd;
+  const s = statements(text).find(([a, b]) => cursor > a && cursor <= b && text.slice(a, cursor).trim());
+  const at = s ? s[1] : cursor;
+  const before = at && text[at - 1] !== "\n" ? "\n" : "", after = at < text.length && text[at] !== "\n" ? "\n" : "";
+  editor.setRangeText(before + sql + after, at, at, "end");
+  const end = at + before.length + sql.length;
+  editor.setSelectionRange(end, end);
+  lastFragment = null; errorAt = null;
   paint();
   editor.focus();
 }
@@ -724,43 +783,222 @@ function statements(text) {
 }
 // the statement of the cursor; behind a semicolon, the statement it ends
 function currentStatement() {
-  const text = editor.value, cursor = editor.selectionStart;
-  const list = statements(text).filter(([a, b]) => text.slice(a, b).replace(/--[^\n]*/g, "").trim());
-  return list.find(([a, b]) => cursor > a && cursor <= b && text.slice(a, cursor).trim()) || list.find(([a, b]) => cursor <= b) || list[list.length - 1];
+  const list = parts(), cursor = editor.selectionStart;
+  return list.find(([a, b]) => cursor > a && cursor <= b) || list.find(([a, b]) => cursor <= b) || list[list.length - 1];
 }
+// the statement that Step runs: that of the cursor or the next one, but none behind the last
+function nextStatement() {
+  const list = parts(), cursor = editor.selectionStart, last = list[list.length - 1];
+  return last && (cursor <= last[1] ? currentStatement() : null);
+}
+// the statements without the space around them, but with the comments before them
+function parts() {
+  const text = editor.value;
+  return statements(text).filter(([a, b]) => withoutComments(text.slice(a, b)).replace(/;$/, "").trim())
+    .map(([a, b]) => { const part = text.slice(a, b); return [a + part.length - part.trimStart().length, b - (part.length - part.trimEnd().length)]; });
+}
+const withoutComments = sql => sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, "").trim();
 
 editor.addEventListener("keydown", ev => {
   if ((ev.ctrlKey || ev.metaKey) && ev.key === "Enter") { ev.preventDefault(); run(ev.shiftKey ? "all" : "statement"); }
+  else if (ev.shiftKey && ev.key === "Enter") { ev.preventDefault(); run("step"); }
   if (ev.key === "Tab") { ev.preventDefault(); editor.setRangeText("    ", editor.selectionStart, editor.selectionEnd, "end"); paint(); }
 });
 editor.addEventListener("input", () => { lastFragment = null; });
-$("run").onclick = () => run("all");
-$("clear").onclick = () => { editor.value = ""; lastFragment = null; errorAt = null; paint(); editor.focus(); };
-$("newSession").onclick = async () => { await api("/api/reset", { session }); results([{ tag: "new session on main" }], 0); loadGraph(); };
+$("run").onclick = () => run("step");
+$("runAll").onclick = () => run("all");
+$("clear").onclick = () => {
+  const text = editor.value;
+  editor.value = ""; lastFragment = null; errorAt = null; paint(); editor.focus();
+  if (text.trim()) flash("SQL cleared.", () => { editor.value = text + (editor.value.trim() ? "\n" + editor.value : ""); paint(); editor.focus(); });
+};
+$("newSession").onclick = async () => {
+  await api("/api/reset", { session });
+  shown.length = 0; showResult(-1);
+  flash("New session on main. The tables and branches are still there.");
+  loadGraph();
+};
 
-function flash(message) { results([{ notices: [message] }], null); }
+// the border between the SQL and the output
+$("splitter").addEventListener("pointerdown", ev => {
+  const from = ev.clientY, height = $("editorWrap").offsetHeight, most = height + $("results").offsetHeight - 60;
+  const move = e => { $("editorWrap").style.flexBasis = Math.max(80, Math.min(most, height + e.clientY - from)) + "px"; };
+  $("splitter").setPointerCapture(ev.pointerId);
+  $("splitter").addEventListener("pointermove", move);
+  $("splitter").addEventListener("pointerup", () => $("splitter").removeEventListener("pointermove", move), { once: true });
+});
+
+// the examples: each creates the tables and branches it names, which get a number if they exist (there is no DROP TABLE)
+const EXAMPLES = [
+  { title: "Branch and compare", names: ["product", "sale"], sql: `-- a branch sees the rows of its parent; its writes stay in it
+CREATE TABLE product (id integer NOT NULL PRIMARY KEY, name text NOT NULL, price numeric(10,2) NOT NULL);
+INSERT INTO product VALUES (1, 'apple', 0.50), (2, 'pear', 0.80), (3, 'plum', 1.20);
+CREATE BRANCH sale FROM main;
+UPDATE product VERSION sale SET price = price * 0.8 WHERE id < 3;
+INSERT INTO product VERSION sale VALUES (4, 'cherry', 3.00);
+
+SELECT * FROM product VERSION main;
+SELECT * FROM product VERSION sale;
+-- the rows that differ, with the branch of each
+SELECT * FROM DIFF(product VERSION sale, product VERSION main);` },
+  { title: "Merge with a conflict", names: ["account", "audit"], sql: `CREATE TABLE account (id integer NOT NULL PRIMARY KEY, balance integer NOT NULL);
+INSERT INTO account VALUES (1, 100), (2, 200), (3, 300);
+CREATE BRANCH audit FROM main;
+-- both branches change account 1: a conflict
+UPDATE account VERSION audit SET balance = balance + 10 WHERE id < 3;
+UPDATE account VERSION main SET balance = 0 WHERE id = 1;
+
+-- KEEP SOURCE takes the value of audit, KEEP TARGET that of main; without ON CONFLICT the merge fails
+MERGE BRANCH audit INTO main ON CONFLICT KEEP SOURCE;
+SELECT * FROM account VERSION main;` },
+  { title: "Query many branches", names: ["plan", "base", "cheap", "fast", "fastest"], sql: `-- alternatives, each in a branch: see the tree on the left
+CREATE TABLE plan (step integer NOT NULL, cost integer NOT NULL);
+CREATE BRANCH base FROM main;
+INSERT INTO plan VERSION base VALUES (1, 50), (2, 70), (3, 90);
+CREATE BRANCH cheap FROM base;
+CREATE BRANCH fast FROM base;
+UPDATE plan VERSION cheap SET cost = cost - 20 WHERE step = 3;
+UPDATE plan VERSION fast SET cost = cost * 2 WHERE step = 1;
+CREATE BRANCH fastest FROM fast;
+DELETE FROM plan VERSION fastest WHERE step = 2;
+
+-- one query over all branches below base
+SELECT branch, count(*), sum(cost) FROM plan VERSION ALL DESCENDANTS OF base GROUP BY branch;` },
+  { title: "Change the schema of a branch", names: ["customer", "trial"], sql: `CREATE TABLE customer (id integer NOT NULL PRIMARY KEY, balance integer NOT NULL);
+INSERT INTO customer VALUES (1, 100), (2, 250);
+CREATE BRANCH trial FROM main;
+-- main keeps its columns
+ALTER TABLE customer VERSION trial ADD COLUMN tier integer DEFAULT 0;
+ALTER TABLE customer VERSION trial ALTER COLUMN balance TYPE numeric(14,2) USING balance * 1.1;
+UPDATE customer VERSION trial SET tier = 1 WHERE id = 2;
+
+SELECT * FROM customer VERSION trial;
+SELECT * FROM customer VERSION main;` },
+  { title: "Session branch and transactions", names: ["note", "draft"], sql: `CREATE TABLE note (id integer NOT NULL, body text NOT NULL);
+INSERT INTO note VALUES (1, 'first');
+CREATE BRANCH draft FROM main;
+-- statements without VERSION use the branch of the session
+SET branch = draft;
+INSERT INTO note VALUES (2, 'second');
+SELECT * FROM note;
+SET branch = main;
+SELECT * FROM note;
+
+-- a transaction works in a private branch: COMMIT merges it, ROLLBACK drops it
+BEGIN;
+UPDATE note SET body = 'changed' WHERE id = 1;
+SELECT * FROM note;
+ROLLBACK;
+SELECT * FROM note;` },
+  { title: "Primary and foreign keys", names: ["author", "book", "edit"], sql: `CREATE TABLE author (id integer NOT NULL PRIMARY KEY, name text NOT NULL);
+CREATE TABLE book (id integer NOT NULL PRIMARY KEY, author_id integer REFERENCES author ON DELETE CASCADE);
+INSERT INTO author VALUES (1, 'Ada'), (2, 'Alan');
+INSERT INTO book VALUES (10, 1), (11, 1), (12, 2);
+CREATE BRANCH edit FROM main;
+-- the delete cascades to the books, in this branch only
+DELETE FROM author VERSION edit WHERE id = 1;
+SELECT * FROM book VERSION edit;
+SELECT * FROM book VERSION main;
+
+-- keys hold in every branch: this fails, as author 2 exists
+INSERT INTO author VERSION edit VALUES (2, 'Grace');` },
+  { title: "Functions as values (lambdas)", names: ["nums", "lambdas"], sql: `CREATE TABLE nums (x float NOT NULL, y float NOT NULL, z float NOT NULL);
+INSERT INTO nums VALUES (1, 2, 3), (4, 5, 6);
+-- f is a function, g one that takes a function
+CREATE TABLE lambdas (id integer NOT NULL,
+  f lambda(float, float, float -> float),
+  g lambda(float, float, float, (float, float, float -> float) -> float));
+INSERT INTO lambdas VALUES
+  (1, lambda(x, y, z)(x + y * z), lambda(x, y, z, f)(f(x, y, z) * 2)),
+  (2, lambda(x, y, z)(x * y * z), lambda(x, y, z, f)(f(x, y, z) + 1));
+
+-- the function of each row, applied to the function of each row
+SELECT l.id, avg(l.g(a.x, a.y, a.z, l.f)) FROM nums a, lambdas l GROUP BY l.id;` },
+];
+EXAMPLES.forEach((e, i) => el("option", { value: i, text: e.title }, $("examples")));
+
+function exampleSql(example) {
+  const taken = new Set([...graph.tables, ...graph.branches.map(b => b.name)]);
+  let suffix = "";
+  for (let n = 2; example.names.some(name => taken.has(name + suffix)); n++) suffix = "_" + n;
+  const sql = example.sql.replace(new RegExp(`\\b(${example.names.join("|")})\\b`, "g"), "$1" + suffix);
+  return (graph.branch && graph.branch !== "main" ? "SET branch = main;\n" : "") + sql;
+}
+
+$("examples").onchange = async () => {
+  const example = EXAMPLES[$("examples").value];
+  $("examples").value = "";
+  if (!example) return;
+  await loadGraph();  // the names that exist by now, also those of other sessions
+  // below the statements that are there, with the cursor at its start
+  const text = editor.value.trimEnd(), start = text ? text.length + 2 : 0;
+  editor.value = (text ? text + "\n\n" : "") + exampleSql(example) + "\n";
+  lastFragment = null; errorAt = null;
+  goTo(start);
+};
+
+// a line above the SQL, until the next run; undo: the action of its button
+function flash(message, undo) {
+  $("message").replaceChildren(el("span", { text: message || "" }));
+  if (undo) el("button", { cls: "btn", text: "Undo" }, $("message")).onclick = () => { flash(""); undo(); };
+  $("message").style.display = message ? "flex" : "none";
+}
+
+
+// the cursor to a position, in view with the statement there
+function goTo(at) {
+  editor.focus({ preventScroll: true });
+  editor.setSelectionRange(at, at);
+  paint();
+  const band = $("current");
+  if (!band) editor.scrollTop = editor.scrollHeight;
+  else if (band.offsetTop < editor.scrollTop || band.offsetHeight > editor.clientHeight) editor.scrollTop = band.offsetTop - 10;
+  else if (band.offsetTop + band.offsetHeight > editor.scrollTop + editor.clientHeight) editor.scrollTop = band.offsetTop + band.offsetHeight - editor.clientHeight + 10;
+  $("highlight").scrollTop = editor.scrollTop;
+}
+
+// runs SQL and shows its result; \returns whether it succeeded, or the offset of its error in it if that is known
+async function execute(sql) {
+  let r;
+  try {
+    r = await api("/api/query", { session, sql });
+    banner(r.benchmark ? `A benchmark runs (${r.benchmark}): queries here share the machine and disturb its timings.` : "");
+  } catch (e) {
+    r = { results: [{ error: { message: e.message } }], ms: null };
+  }
+  const texts = statements(sql).map(([a, b]) => sql.slice(a, b)).filter(withoutComments);
+  r.results.forEach((result, i) => shown.push({ result, sql: withoutComments(texts[i] || sql).replace(/\s+/g, " "), ms: r.results.length === 1 ? r.ms : null }));
+  shown.splice(0, shown.length - 200);
+  showResult(shown.length - 1);
+  return r.results.some(x => x.error) ? { error: errorOffset(r.results, sql, 0) } : { error: false };
+}
 
 let running = false;
+// step: the statement of the cursor, then to the next; statement: stays; all: from the top; the first two run the selection if there is one
 async function run(what) {
   if (running) return;
-  let offset = 0, end = editor.value.length;
-  if (editor.selectionStart !== editor.selectionEnd) [offset, end] = [editor.selectionStart, editor.selectionEnd];
-  else if (what === "statement") { const s = currentStatement(); if (!s) return; [offset, end] = s; }
-  const sql = editor.value.slice(offset, end);
-  if (!sql.trim()) return;
-  running = true; $("run").disabled = true; $("results").style.opacity = 0.5;
+  const text = editor.value, selected = what !== "all" && editor.selectionStart !== editor.selectionEnd;
+  const list = what === "all" ? parts() : selected ? [[editor.selectionStart, editor.selectionEnd]] : [what === "step" ? nextStatement() : currentStatement()].filter(Boolean);
+  if (!list.length) { flash(parts().length ? "The end of the SQL: click a statement to go on from there." : "Write SQL or choose an example first."); return; }
+  running = true; $("run").disabled = $("runAll").disabled = true; editor.readOnly = true;
+  flash(""); errorAt = null;
   try {
-    const r = await api("/api/query", { session, sql });
-    results(r.results, r.ms);
-    banner(r.benchmark ? `A benchmark runs (${r.benchmark}): queries here share the machine and disturb its timings.` : "");
-    errorAt = errorOffset(r.results, sql, offset);
-    if (errorAt != null) editor.setSelectionRange(errorAt, errorAt);
-    paint();
-  } catch (e) {
-    results([{ error: { message: e.message } }], null);
+    for (const [start, end] of list) {
+      if (what === "all") goTo(start + 1);
+      const { error } = await execute(text.slice(start, end));
+      if (error !== false) { errorAt = error == null ? start : start + error; if (!selected) goTo(Math.max(errorAt, start + 1)); else paint(); return; }
+    }
+    if (selected || what === "statement") { paint(); return; }
+    // the next statement, or behind the last one
+    const next = parts().find(([a]) => a >= list[list.length - 1][1]);
+    if (next) goTo(next[0] === list[list.length - 1][1] ? next[0] + 1 : next[0]);
+    else {
+      if (!/\n\s*$/.test(editor.value)) editor.value += "\n";
+      goTo(editor.value.length);
+    }
   } finally {
-    running = false; $("run").disabled = false; $("results").style.opacity = 1;
-    loadGraph();
+    running = false; $("run").disabled = $("runAll").disabled = false; editor.readOnly = false;
+    await loadGraph();
   }
 }
 
@@ -779,25 +1017,41 @@ function errorOffset(list, sql, offset) {
 }
 
 const numeric = /^-?\d+(\.\d+)?([eE][-+]?\d+)?$/;
-function results(list, ms) {
-  const out = $("results");
-  out.replaceChildren();
-  if (ms != null) el("div", { cls: "hint", text: `${list.length} statement${list.length === 1 ? "" : "s"} · ${ms.toFixed(1)} ms` }, out);
-  for (const r of list) {
-    const box = el("div", { cls: "result" }, out);
-    for (const n of r.notices || []) el("div", { cls: "notice", text: n }, box);
-    if (r.error) el("div", { cls: "error", text: (r.error.code ? r.error.code + ": " : "") + r.error.message }, box);
-    if (r.columns) {
-      const shown = r.rows.length < r.count ? ` (showing ${r.rows.length})` : "";
-      el("div", { cls: "meta", text: `${r.tag || ""} · ${r.count} row${r.count === 1 ? "" : "s"}${shown}` }, box);
-      box.appendChild(gridTable(r.columns, r.rows));
-    } else if (r.tag) el("div", { cls: "meta", text: r.tag }, box);
-  }
+const plural = (n, noun) => `${n} ${noun}${Number(n) === 1 ? "" : "s"}`;
+// the command tag of a statement without rows, in words
+function done(tag) {
+  const m = /^(INSERT 0|UPDATE|DELETE|MERGE|COPY) (\d+)$/.exec(tag);
+  if (m) return plural(m[2], "row") + " " + { "INSERT 0": "inserted", UPDATE: "updated", DELETE: "deleted", MERGE: "merged", COPY: "copied" }[m[1]];
+  const words = tag.toLowerCase();
+  return { "create table": "table created", "create branch": "branch created", "drop branch": "branch dropped", "alter table": "table altered", "create index": "index created",
+           begin: "transaction started", commit: "transaction committed", rollback: "transaction rolled back", set: "setting changed" }[words] || words;
 }
+// the results of the session, of which the output shows one: the last, or that of the arrows
+const shown = [];
+let shownResult = -1;
+function showResult(k) {
+  shownResult = k;
+  const out = $("results"), entry = shown[k];
+  out.replaceChildren(); out.scrollTop = 0;
+  $("older").disabled = k <= 0; $("newer").disabled = k >= shown.length - 1;
+  $("outputSql").textContent = $("outputSql").title = entry ? entry.sql : "";
+  $("outputInfo").textContent = "";
+  if (!entry) { el("div", { cls: "text empty", text: "Step through the SQL: the result of each statement appears here." }, out); return; }
+  const r = entry.result, info = [];
+  if (r.columns) info.push(plural(r.count, "row") + (r.rows.length < r.count ? ` (showing ${r.rows.length})` : ""));
+  if (entry.ms != null) info.push(entry.ms.toFixed(1) + " ms");
+  $("outputInfo").textContent = info.join(" \u00B7 ");
+  if (r.error) el("div", { cls: "text error", text: (r.error.code ? r.error.code + ": " : "") + r.error.message }, out);
+  else if (r.columns) out.appendChild(gridTable(r.columns, r.rows));
+  else if (r.tag) el("div", { cls: "text done", text: done(r.tag) }, out);
+  for (const n of r.notices || []) el("div", { cls: "text notice", text: n }, out);
+}
+$("older").onclick = () => showResult(shownResult - 1);
+$("newer").onclick = () => showResult(shownResult + 1);
 function gridTable(columns, rows) {
   const t = el("table", { cls: "grid" });
   const head = el("tr", {}, el("thead", {}, t));
-  columns.forEach(c => el("th", { text: c }, head));
+  columns.forEach((c, i) => el("th", { text: c, cls: rows.length && rows.every(r => r[i] === null || numeric.test(r[i])) ? "num" : "" }, head));
   const body = el("tbody", {}, t);
   for (const row of rows) {
     const tr = el("tr", {}, body);
@@ -827,10 +1081,16 @@ $("graph").addEventListener("contextmenu", ev => {
 });
 document.addEventListener("click", ev => { if (!menu.contains(ev.target)) menu.style.display = "none"; });
 async function runNow(sql) {
-  const r = await api("/api/query", { session, sql }).catch(e => ({ results: [{ error: { message: e.message } }] }));
-  results(r.results, r.ms ?? null);
-  loadGraph();
+  if (running) return;
+  flash("");
+  await execute(sql);
+  await loadGraph();
 }
+
+editor.value = sessionStorage.tardisSql || "";
+editor.setSelectionRange(0, 0);
+showResult(-1);
+paint();
 
 // ---------------------------------------------------------------- benchmarks
 const MODE_FLAGS = {
