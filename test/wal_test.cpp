@@ -205,6 +205,11 @@ namespace {
         exec("UPDATE k SET v = 20 WHERE id = 2;", "master", &conflicting);
         exec("UPDATE k SET v = 21 WHERE id = 2;");
         EXPECT_THROW(QueryCompiler::commitTransaction(*db, conflicting), QueryCompiler::TransactionError);
+        // so does a serializable one that read what another wrote, though they wrote different tuples
+        auto stale = QueryCompiler::beginTransaction(*db, "master", QueryCompiler::Isolation::Serializable);
+        exec("UPDATE k SET v = 30 WHERE id = 3;", "master", &stale);
+        exec("UPDATE k SET v = 10 WHERE id = 1;");
+        EXPECT_THROW(QueryCompiler::commitTransaction(*db, stale), QueryCompiler::TransactionError);
         // open when the database ends: its writes are lost
         auto open = QueryCompiler::beginTransaction(*db, "master");
         exec("UPDATE k SET v = 99;", "master", &open);

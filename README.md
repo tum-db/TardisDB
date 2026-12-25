@@ -202,7 +202,8 @@ DROP BRANCH b17 CASCADE;
 including randomised comparisons with a reference model. Statements may be issued from several threads
 at once (one agent per branch); NOTES.md, concurrent clients, describes what excludes what. In
 `pgserver`, a transaction block (`BEGIN` ... `COMMIT`) has snapshot isolation in a private branch that
-`COMMIT` merges back and `ROLLBACK` drops. A statement that fails leaves no writes (`SET atomic_statements = off`
+`COMMIT` merges back and `ROLLBACK` drops; `BEGIN ISOLATION LEVEL SERIALIZABLE` or `SET default_transaction_isolation =
+'serializable'` also fails a commit (40001) that read a table others wrote since. A statement that fails leaves no writes (`SET atomic_statements = off`
 keeps them, for comparisons), and a data directory makes the database durable ([below](#a-data-directory-sql--d-and-pgserver--d)). `ALTER COLUMN ... TYPE` puts a column of the new type in the
 place of the old one in the branch; versions without its value convert the old one on read, and `SET
 alter_column_type = eager` (the default) or `lazy` decides whether the statement rewrites them

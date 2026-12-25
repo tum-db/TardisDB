@@ -1,12 +1,14 @@
 // Transactions over several statements (QueryCompiler::Transaction): a private branch forked at BEGIN,
 // merged at COMMIT with first-committer-wins and dropped at ROLLBACK. Snapshot reads, own writes, no
-// lost updates under concurrent increments, and which statements a transaction confines or refuses
+// lost updates under concurrent increments, serializable transactions against serial execution, and which statements a transaction confines or refuses
 
 #include "codegen/LLVMCompat.hpp"
 #include <algorithm>
 #include <atomic>
 #include <functional>
 #include <mutex>
+#include <optional>
+#include <random>
 #include <thread>
 #include "foundations/Parallel.hpp"
 #include "runtime/SqlTuple.hpp"
@@ -15,6 +17,7 @@
 
 namespace {
 
+    using QueryCompiler::Isolation;
     using QueryCompiler::Transaction;
     using QueryCompiler::TransactionError;
 
@@ -59,6 +62,74 @@ namespace {
                 thrown = e.sqlState;
             }
             EXPECT_EQ(thrown, sqlState);
+        }
+
+        /// Interleaves random transactions that write what they computed from their reads, then runs the committed ones
+        /// one after another in the order of their commits. \returns Whether these read and left the same
+        bool serialEquivalent(Isolation isolation, unsigned seed, int & commits, int & aborts) {
+            constexpr int tables = 4, rows = 3, sessions = 3, steps = 60;
+            struct Step { int from, to, key; bool insert; };
+            struct Program {
+                std::vector<Step> steps;
+                std::vector<std::string> seen; // what its reads returned
+            };
+            auto fresh = [&]() {
+                auto database = std::make_unique<Database>();
+                db.swap(database);
+                for (int i = 0; i < tables; ++i) {
+                    exec("create table r" + std::to_string(i) + " ( k integer not null , x integer not null );");
+                    for (int k = 0; k < rows; ++k) exec("insert into r" + std::to_string(i) + " ( k , x ) values ( " + std::to_string(k) + " , 1 );");
+                }
+            };
+            auto run = [&](const Step & step, const Transaction * transaction) {
+                std::string sum = query("select sum(x) from r" + std::to_string(step.from) + ";", transaction).at(0);
+                const std::string value = std::to_string(std::stoll(sum.substr(1)) % 1000 + 1);
+                const std::string to = "r" + std::to_string(step.to), key = std::to_string(step.key);
+                if (step.insert) exec("insert into " + to + " ( k , x ) values ( " + key + " , " + value + " );", transaction);
+                else exec("update " + to + " set x = " + value + " where k = " + key + ";", transaction);
+                return sum;
+            };
+            auto state = [&]() {
+                std::vector<std::string> all;
+                for (int i = 0; i < tables; ++i) {
+                    for (auto & row : query("select k , x from r" + std::to_string(i) + ";")) all.push_back(std::to_string(i) + row);
+                }
+                return all;
+            };
+            std::mt19937 random(seed);
+            auto pick = [&](int n) { return static_cast<int>(random() % n); };
+            fresh();
+            std::vector<Program> committed;
+            std::vector<std::optional<std::pair<Transaction, Program>>> open(sessions);
+            for (int i = 0; i < steps; ++i) {
+                auto & session = open[pick(sessions)];
+                if (!session) {
+                    session.emplace(QueryCompiler::beginTransaction(*db, "main", isolation), Program());
+                } else if (session->second.steps.size() < 2 && pick(4) > 0) {
+                    Step step{pick(tables), pick(tables), pick(rows), pick(4) == 0};
+                    session->second.seen.push_back(run(step, &session->first));
+                    session->second.steps.push_back(step);
+                } else {
+                    try {
+                        QueryCompiler::commitTransaction(*db, session->first);
+                        committed.push_back(session->second);
+                        ++commits;
+                    } catch (const TransactionError &) {
+                        ++aborts;
+                    }
+                    session.reset();
+                }
+            }
+            for (auto & session : open) {
+                if (session) QueryCompiler::rollbackTransaction(*db, session->first);
+            }
+            const auto interleaved = state();
+            fresh();
+            bool equal = true;
+            for (auto & program : committed) {
+                for (size_t s = 0; s < program.steps.size(); ++s) equal &= (run(program.steps[s], nullptr) == program.seen[s]);
+            }
+            return equal && state() == interleaved;
         }
 
         std::unique_ptr<Database> db;
@@ -231,6 +302,156 @@ namespace {
         EXPECT_EQ(x(1), "(" + std::to_string(10 + workers * increments) + ")");
         EXPECT_EQ(db->_branches.size(), 1u);
         std::cout << "[          ] " << conflicts << " conflicting commits retried\n";
+    }
+
+    TEST_F(TransactionTest, SnapshotIsolationAllowsWriteSkew) {
+        Transaction first = QueryCompiler::beginTransaction(*db, "main");
+        Transaction second = QueryCompiler::beginTransaction(*db, "main");
+        EXPECT_EQ(query("select sum(x) from t;", &first), query("select sum(x) from t;", &second));
+        exec("update t set x = 0 where k = 1;", &first);
+        exec("update t set x = 0 where k = 2;", &second);
+        QueryCompiler::commitTransaction(*db, first);
+        QueryCompiler::commitTransaction(*db, second);
+        EXPECT_EQ(query("select k , x from t;"), (std::vector<std::string>{"(1, 0)", "(2, 0)", "(3, 30)"}));
+    }
+
+    // the write skew above: the second commit fails, as the first wrote the table it read
+    TEST_F(TransactionTest, SerializableRefusesWriteSkew) {
+        for (const std::string branch : {"main", "b"}) {
+            if (branch == "b") exec("create branch b from main;");
+            const auto before = query("select k , x from t where k > 1;", nullptr, branch);
+            Transaction first = QueryCompiler::beginTransaction(*db, branch, Isolation::Serializable);
+            Transaction second = QueryCompiler::beginTransaction(*db, branch, Isolation::Serializable);
+            exec("update t set x = x + 100 where k = 1;", &first, branch);
+            exec("update t set x = x + 100 where k = 2;", &second, branch);
+            QueryCompiler::commitTransaction(*db, first);
+            expectError("40001", [&] { QueryCompiler::commitTransaction(*db, second); });
+            EXPECT_EQ(query("select k , x from t where k > 1;", nullptr, branch), before);
+            EXPECT_EQ(x(1, nullptr, branch), branch == "b" ? "(210)" : "(110)");
+        }
+        EXPECT_EQ(db->_branches.size(), 2u);
+    }
+
+    // every kind of write of another statement counts, however the transaction read the table
+    TEST_F(TransactionTest, SerializableChecksEveryReadAndWrite) {
+        exec("create table u ( k integer not null , x integer not null );");
+        exec("create table log ( n bigint );");
+        const std::vector<std::string> reads = {
+            "select x from t where k = 1;",
+            "select t.x from t , u where t.k = u.k;",
+            "select k from u where k = (select max(k) from t);",
+            "select s.k from (select k from t) s;",
+            "with c as (select k from t) select k from c;",
+            "with recursive c(n) as (select 1 union all select n + 1 from c , t where n = k and n < 3) select n from c;",
+            "select k from u union all select k from t;",
+            "select k from t order by k limit 1;",
+            "insert into log select count(*) from t;",
+            "update t set x = 5 where k = 77;",
+            "delete from t where k = 77;",
+        };
+        int key = 100;
+        for (auto & read : reads) {
+            for (const std::string write : {"insert", "update", "delete"}) {
+                SCOPED_TRACE(read + " against " + write);
+                ++key;
+                exec("insert into t ( k , x ) values ( " + std::to_string(key) + " , 1 );");
+                Transaction t = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+                query(read, &t);
+                EXPECT_EQ(t.reads.count("t"), 1u);
+                exec("insert into u ( k , x ) values ( 1 , 1 );", &t);
+                if (write == "insert") exec("insert into t ( k , x ) values ( 99 , 1 );");
+                if (write == "update") exec("update t set x = 2 where k = " + std::to_string(key) + ";");
+                if (write == "delete") exec("delete from t where k = " + std::to_string(key) + ";");
+                expectError("40001", [&] { QueryCompiler::commitTransaction(*db, t); });
+            }
+        }
+        EXPECT_EQ(query("select k from u;").size(), 0u);
+        EXPECT_EQ(query("select n from log;").size(), 0u);
+
+        // a column added since is a change of what SELECT * reads
+        Transaction t = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        query("select * from t;", &t);
+        exec("insert into u ( k , x ) values ( 1 , 1 );", &t);
+        exec("alter table t add column y integer default 0;");
+        expectError("40001", [&] { QueryCompiler::commitTransaction(*db, t); });
+    }
+
+    TEST_F(TransactionTest, SerializableCommitsWithoutConflict) {
+        exec("create table u ( k integer not null , x integer not null );");
+        // reads of tables nobody else wrote, and writes without reads
+        Transaction first = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        Transaction second = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        exec("update t set x = 11 where k = 1;", &first);
+        exec("insert into u ( k , x ) values ( 1 , 1 );", &first);
+        exec("insert into u ( k , x ) values ( 2 , 2 );", &second);
+        QueryCompiler::commitTransaction(*db, first);
+        QueryCompiler::commitTransaction(*db, second);
+        EXPECT_EQ(query("select k from u;"), (std::vector<std::string>{"(1)", "(2)"}));
+        // one that only reads is serializable at its BEGIN
+        Transaction reader = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        exec("update t set x = 12 where k = 1;");
+        EXPECT_EQ(x(1, &reader), "(11)");
+        QueryCompiler::commitTransaction(*db, reader);
+        // writes of another branch, and those before the BEGIN, do not matter
+        exec("create branch b from main;");
+        Transaction last = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        exec("update t version b set x = 0;");
+        exec("update t set x = x + 1 where k = 1;", &last);
+        QueryCompiler::commitTransaction(*db, last);
+        EXPECT_EQ(x(1), "(13)");
+    }
+
+    TEST_F(TransactionTest, SerializableReadsItsBranchOnly) {
+        exec("create branch b from main;");
+        Transaction t = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+        EXPECT_EQ(query("select x from t version main where k = 1;", &t), (std::vector<std::string>{"(10)"}));
+        expectError("0A000", [&] { query("select x from t version b;", &t); });
+        expectError("0A000", [&] { query("select branch , sum(x) from t version all group by branch;", &t); });
+        QueryCompiler::rollbackTransaction(*db, t);
+    }
+
+    TEST_F(TransactionTest, SerializableEqualsTheOrderOfCommits) {
+        int commits = 0, aborts = 0, skewed = 0, ignoredCommits = 0, ignoredAborts = 0;
+        for (unsigned seed = 1; seed <= 12; ++seed) {
+            EXPECT_TRUE(serialEquivalent(Isolation::Serializable, seed, commits, aborts)) << "seed " << seed;
+            skewed += !serialEquivalent(Isolation::Snapshot, seed, ignoredCommits, ignoredAborts);
+        }
+        EXPECT_GT(commits, 0);
+        EXPECT_GT(aborts, 0);
+        EXPECT_GT(skewed, 0); // the comparison finds the anomalies of snapshot isolation
+        std::cout << "[          ] serializable: " << commits << " commits, " << aborts << " aborts; snapshot isolation: "
+                  << ignoredCommits << " commits, " << ignoredAborts << " aborts, " << skewed << " of 12 runs not serial\n";
+    }
+
+    // two rows of which at least one stays 1: from several threads at once, each clears one only while both are set
+    TEST_F(TransactionTest, SerializableKeepsAnInvariant) {
+        exec("create table d ( k integer not null , x integer not null );");
+        exec("insert into d ( k , x ) values ( 0 , 1 );");
+        exec("insert into d ( k , x ) values ( 1 , 1 );");
+        std::atomic<int> violations(0), errors(0);
+        std::vector<std::thread> pool;
+        for (int w = 0; w < 4; ++w) {
+            pool.emplace_back([&, w]() {
+                for (int i = 0; i < 25; ++i) {
+                    Transaction t = QueryCompiler::beginTransaction(*db, "main", Isolation::Serializable);
+                    try {
+                        const std::string sum = query("select sum(x) from d;", &t).at(0), key = std::to_string(w % 2);
+                        if (sum == "(0)") ++violations;
+                        exec("update d set x = " + std::string(sum == "(2)" ? "0" : "1") + " where k = " + key + ";", &t);
+                        QueryCompiler::commitTransaction(*db, t);
+                    } catch (const TransactionError & e) {
+                        if (e.sqlState != "40001") ++errors;
+                    } catch (const std::exception &) {
+                        ++errors;
+                    }
+                }
+            });
+        }
+        for (auto & thread : pool) thread.join();
+        EXPECT_EQ(violations, 0);
+        EXPECT_EQ(errors, 0);
+        EXPECT_NE(query("select sum(x) from d;").at(0), "(0)");
+        EXPECT_EQ(db->_branches.size(), 1u);
     }
 
 }

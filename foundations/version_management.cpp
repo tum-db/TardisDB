@@ -1121,6 +1121,24 @@ std::vector<tid_t> diverging_tuples(Table & table, branch_id_t a, branch_id_t b)
     return tids;
 }
 
+static bool any_writes(const Table & table, const std::vector<ident_t> & idents) {
+    return std::any_of(idents.begin(), idents.end(), [&](ident_t ident) {
+        return ident < table._writes.size() && !table._writes[ident].empty();
+    });
+}
+
+bool changed_since_split(Table & table, branch_id_t branch, branch_id_t other) {
+    std::vector<ident_t> since, sinceOther;
+    split_paths(table.getDatabase(), branch, other, since, sinceOther);
+    return any_writes(table, since) || table.getSchema(branch) != table.getSchema(other);
+}
+
+bool wrote_since_split(Database & db, branch_id_t branch, branch_id_t other) {
+    std::vector<ident_t> since, sinceOther;
+    split_paths(db, branch, other, since, sinceOther);
+    return std::any_of(db.getTables().begin(), db.getTables().end(), [&](auto & entry) { return any_writes(*entry.second, since); });
+}
+
 // the tuples DIFF and MERGE look at
 static std::vector<tid_t> candidates(Table & table, branch_id_t a, branch_id_t b) {
     if (!diff_scans_whole_table) {

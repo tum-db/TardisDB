@@ -2,7 +2,7 @@
 // psycopg 3 and JDBC connect to it. One thread per connection; each connection is a session with a
 // current branch (SET branch = b, or options=-c branch=b when connecting), in which the statements
 // without VERSION run. Statements outside of a transaction block autocommit; a block (BEGIN ... COMMIT)
-// is a transaction with snapshot isolation in a private branch (QueryCompiler::Transaction).
+// is a transaction in a private branch (QueryCompiler::Transaction), with snapshot isolation or, on request, serializable.
 //
 // Usage: pgserver [-h host] [-p port] [-t threads] [-l snapshot], where the snapshot of \store in sql becomes the database tardisdb
 
@@ -573,9 +573,11 @@ private:
                 auto end = options.find(' ', pos);
                 std::string setting = options.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
                 auto eq = setting.find('=');
-                if (eq != std::string::npos && isBranchSetting(setting.substr(0, eq))) {
+                const std::string name = lower(setting.substr(0, eq));
+                if (eq != std::string::npos && (isBranchSetting(name) || name == "default_transaction_isolation")) {
                     try {
-                        setBranch(setting.substr(eq + 1));
+                        if (isBranchSetting(name)) setBranch(setting.substr(eq + 1));
+                        else _isolation = isolationLevel(setting.substr(eq + 1));
                     } catch (const SqlError & e) {
                         queue(errorMessage("FATAL", e.sqlState, e.what()));
                         flush();
@@ -678,6 +680,36 @@ private:
         return n == "branch" || n == "tardisdb.branch";
     }
 
+    /// \returns The level named in SQL: the levels below serializable are snapshot isolation
+    static QueryCompiler::Isolation isolationLevel(std::string name)
+    {
+        name = std::regex_replace(lower(trim(name)), std::regex("['\"]"), "");
+        name = std::regex_replace(name, std::regex("\\s+"), " ");
+        if (name == "serializable") return QueryCompiler::Isolation::Serializable;
+        if (name == "repeatable read" || name == "read committed" || name == "read uncommitted" || name == "default") return QueryCompiler::Isolation::Snapshot;
+        throw SqlError("22023", "unknown isolation level \"" + name + "\"");
+    }
+
+    /// \returns The level of ISOLATION LEVEL in the lower-case statement, if it has one
+    static std::optional<QueryCompiler::Isolation> isolationClause(const std::string & statement)
+    {
+        static const std::regex clause(R"(\bisolation\s+level\s+(serializable|\w+\s+\w+)\b)");
+        std::smatch match;
+        if (std::regex_search(statement, match, clause)) return isolationLevel(match[1].str());
+        if (std::regex_search(statement, std::regex(R"(\bisolation\b)"))) throw SqlError("42601", "syntax error in ISOLATION LEVEL");
+        return std::nullopt;
+    }
+
+    /// SET TRANSACTION: as PostgreSQL, only before the first statement of the block, whose reads would be missing otherwise
+    void setBlockIsolation(QueryCompiler::Isolation isolation)
+    {
+        if (!_transaction) return; // PostgreSQL warns
+        if (_blockRan && isolation != _transaction->isolation) {
+            throw SqlError("25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query");
+        }
+        _transaction->isolation = isolation;
+    }
+
     void setBranch(std::string name)
     {
         name = trim(name);
@@ -707,8 +739,9 @@ private:
         const std::string & first = words[0];
         if (first == "begin" || (first == "start" && words.size() > 1 && words[1] == "transaction")) {
             if (!_inBlock) { // as PostgreSQL, a BEGIN in a block changes nothing
-                _transaction = QueryCompiler::beginTransaction(*_db, _branch);
+                _transaction = QueryCompiler::beginTransaction(*_db, _branch, isolationClause(s).value_or(_isolation));
                 _inBlock = true;
+                _blockRan = false;
             }
             outcome.tag = "BEGIN";
         } else if (first == "commit" || first == "end" || first == "rollback" || first == "abort") {
@@ -722,6 +755,12 @@ private:
                 else QueryCompiler::rollbackTransaction(*_db, *transaction);
             }
             outcome.tag = commit ? "COMMIT" : "ROLLBACK";
+        } else if (first == "set" && words.size() > 2 && (words[1] == "transaction" || (words[1] == "session" && words[2] == "characteristics"))) {
+            if (auto isolation = isolationClause(s)) {
+                if (words[1] == "transaction") setBlockIsolation(*isolation);
+                else _isolation = *isolation;
+            }
+            outcome.tag = "SET";
         } else if (first == "set") {
             static const std::regex set(R"(^\s*set\s+(?:session\s+|local\s+)?([a-z_][\w.]*)\s*(?:=|\s+to\s+)\s*(.*?)\s*$)", std::regex::icase);
             std::smatch match;
@@ -729,6 +768,10 @@ private:
             if (isBranchSetting(match[1].str())) {
                 if (_inBlock) throw SqlError("25001", "SET branch cannot run inside a transaction block");
                 setBranch(match[2].str());
+            } else if (lower(match[1].str()) == "default_transaction_isolation") {
+                _isolation = isolationLevel(match[2].str());
+            } else if (lower(match[1].str()) == "transaction_isolation") {
+                setBlockIsolation(isolationLevel(match[2].str()));
             } else {
                 // enable_hashjoin, enable_mergejoin, enable_indexjoin, alter_column_type and atomic_statements: for the session, whose statements run in its thread
                 try {
@@ -738,12 +781,14 @@ private:
                 }
             }
             outcome.tag = "SET"; // other settings are accepted and have no effect
-        } else if (first == "show" && words.size() == 2 && words[1] != "databases" && words[1] != "tables" && words[1] != "branches" && words[1] != "merges") {
-            std::string name = words[1];
+        } else if (first == "show" && (words.size() == 2 || s.find("isolation") != std::string::npos) && words[1] != "databases" && words[1] != "tables" && words[1] != "branches" && words[1] != "merges") {
+            std::string name = words.size() == 2 ? words[1] : "transaction_isolation"; // SHOW TRANSACTION ISOLATION LEVEL
+            const auto isolation = (name == "transaction_isolation" && _transaction) ? _transaction->isolation : _isolation;
             std::string value = isBranchSetting(name) ? _branch
                     : !QueryCompiler::getSetting(name).empty() ? QueryCompiler::getSetting(name)
                     : name == "server_version" ? "16.0 (TardisDB)"
-                    : name == "transaction_isolation" || name == "default_transaction_isolation" ? "repeatable read"
+                    : name == "transaction_isolation" || name == "default_transaction_isolation"
+                            ? (isolation == QueryCompiler::Isolation::Serializable ? "serializable" : "repeatable read")
                     : name == "standard_conforming_strings" ? "on"
                     : name == "client_encoding" || name == "server_encoding" ? "UTF8"
                     : name == "timezone" ? "UTC" : name == "datestyle" ? "ISO, MDY" : "";
@@ -765,6 +810,7 @@ private:
         } else if (first == "discard" || (first == "reset" && words.size() > 1 && words[1] == "all")) {
             if (_inBlock) throw SqlError("25001", lower(trim(statement)) + " cannot run inside a transaction block");
             _branch = "master";
+            _isolation = QueryCompiler::Isolation::Snapshot;
             QueryCompiler::setSetting("enable_hashjoin", "on");
             QueryCompiler::setSetting("enable_mergejoin", "on");
             QueryCompiler::setSetting("enable_indexjoin", "on");
@@ -1098,6 +1144,7 @@ private:
         QueryCompiler::StatementResult result;
         try {
         const QueryCompiler::Transaction * transaction = _transaction ? &*_transaction : nullptr;
+        _blockRan = true;
         result = QueryCompiler::execute(statement + ";", *_db, _branch, [&outcome](Native::Sql::SqlTuple * tuple) {
             std::vector<std::optional<std::string>> row;
             row.reserve(tuple->values.size());
@@ -1321,6 +1368,8 @@ private:
     std::string _branch = "master";
     bool _inBlock = false;     // between BEGIN and COMMIT
     bool _failedBlock = false; // a statement of the block failed
+    bool _blockRan = false;    // a statement of the block ran
+    QueryCompiler::Isolation _isolation = QueryCompiler::Isolation::Snapshot; // of the blocks that name none
     std::optional<QueryCompiler::Transaction> _transaction; // of the block
     bool _skipUntilSync = false;
     std::map<std::string, Prepared> _statements;

@@ -6,6 +6,7 @@
 #define PROTODB_QUERYCOMPILER_HPP
 
 #include <functional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -89,15 +90,22 @@ namespace QueryCompiler {
         Timing timing;                        // of the statement
     };
 
+    /// Snapshot: a commit fails if another wrote a tuple the transaction wrote; Serializable: also if another wrote a table it read
+    enum class Isolation { Snapshot, Serializable };
+
     /// A transaction of a session over several statements (BEGIN ... COMMIT). It runs in a private branch,
     /// its snapshot, forked from the session's branch at BEGIN: its statements see the branch as it was
     /// then, with their own writes, and other statements do not see these writes. COMMIT merges the
     /// snapshot into the branch with MergePolicy::FirstCommitterWins and drops it; ROLLBACK drops it.
     /// This is snapshot isolation: of two transactions that write the same tuple, the second to commit
     /// fails, while two that each read what the other writes may both commit (write skew).
+    /// With Isolation::Serializable, a commit that writes also fails if a table the transaction read was
+    /// written in the branch since BEGIN: the transactions are then serializable in the order of their commits.
     struct Transaction {
         std::string branch;   // of the session, which the transaction commits into
         std::string snapshot; // the private branch, under a name that no statement can name
+        Isolation isolation = Isolation::Snapshot;
+        mutable std::set<std::string> reads; // the tables its statements read (Isolation::Serializable)
     };
 
     /// A statement that a transaction does not allow, or a commit that conflicts, with its SQLSTATE
@@ -108,10 +116,10 @@ namespace QueryCompiler {
 
     /// BEGIN in \p branch. Like the statements that change the catalog, BEGIN, COMMIT and ROLLBACK hold
     /// the catalog latch exclusive: they create, merge and drop the snapshot.
-    Transaction beginTransaction(Database & db, const std::string & branch);
+    Transaction beginTransaction(Database & db, const std::string & branch, Isolation isolation = Isolation::Snapshot);
 
     /// COMMIT. \throws TransactionError (40001) if a transaction that committed since the BEGIN of this
-    /// one, or a statement outside of transactions, wrote a tuple this one wrote; nothing is committed then
+    /// one, or a statement outside of transactions, wrote a tuple this one wrote or, if serializable, a table it read; nothing is committed then
     void commitTransaction(Database & db, const Transaction & transaction);
 
     /// ROLLBACK

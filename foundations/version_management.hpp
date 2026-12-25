@@ -288,6 +288,12 @@ void prepare_scan(Table & table, branch_id_t branch);
 /// that is an ancestor of one of the branches only, i.e. after the fork at which their paths split
 std::vector<tid_t> diverging_tuples(Table & table, branch_id_t a, branch_id_t b);
 
+/// \returns Whether the branch wrote or deleted a tuple of the table since it and \p other split, or its columns differ from those of \p other
+bool changed_since_split(Table & table, branch_id_t branch, branch_id_t other);
+
+/// \returns Whether the branch wrote or deleted a tuple of any table since it and \p other split
+bool wrote_since_split(Database & db, branch_id_t branch, branch_id_t other);
+
 /// DIFF and MERGE scan the whole table instead of the diverging tuples (for comparisons)
 extern bool diff_scans_whole_table;
 

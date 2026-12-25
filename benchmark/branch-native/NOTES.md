@@ -827,19 +827,32 @@ connection.
   the session's branch, the block's statements read and write it (also under `VERSION` of the session's
   branch), `COMMIT` merges it back with `MergePolicy::FirstCommitterWins` and drops it, `ROLLBACK` drops
   it. A tuple that another transaction, or a statement outside of transactions, wrote since the `BEGIN`
-  makes the commit fail with 40001, and nothing of the block is committed; write skew remains possible.
+  makes the commit fail with 40001, and nothing of the block is committed; write skew remains possible, unless
+  the transactions are serializable (below).
   In a block, only `SELECT`, `INSERT`, `UPDATE` and `DELETE` run, writes only of the session's branch,
   and `SET branch` is refused (25001); `VERSION ALL`, `DESCENDANTS` and `LEAVES` read the committed
   branches as they are. The private branch has no name a statement can use and is not listed; its
   parent cannot be dropped while it exists. A connection that ends in a block rolls it back, and after
   an error of the block, every statement but `COMMIT` and `ROLLBACK` is refused until its end, as in
-  PostgreSQL. Keys are not checked at commit: two transactions may insert the same key.
-  `test/transaction_test.cpp` (8 tests) checks snapshot reads, own writes, rollback, first-committer-wins
+  PostgreSQL. A commit checks primary and foreign keys as a merge does.
+  `test/transaction_test.cpp` (15 tests) checks snapshot reads, own writes, rollback, first-committer-wins
   and which statements run, and has 6 threads increment a counter that they read and write in separate
   statements of a transaction, retrying on 40001, without losing an increment. A commit drops its
   snapshot, which folds main's identifiers back (Garbage collection, Identifiers): over 20 000
   transactions through `pgserver` (1 000 tuples, one thread per query), `COMMIT` stays at 0.13-0.21 ms;
   without folding it grew from 0.6 to 7.8 ms, since merge and drop walked all identifiers so far.
+* **Serializable transactions**: `BEGIN ISOLATION LEVEL SERIALIZABLE`, `SET TRANSACTION ISOLATION LEVEL` before the
+  first statement of a block, or `default_transaction_isolation` for the session (also when connecting); the
+  other levels are snapshot isolation. The transaction notes the tables its statements read (also those of
+  `UPDATE` and `DELETE`). A commit that writes fails with 40001 if the session's branch wrote one of them, or
+  changed its columns, since the `BEGIN`: the write lists per identifier tell without looking at a tuple. The
+  committed transactions are then equivalent to running them in the order of their commits, those that only read
+  at their `BEGIN`, which are never refused. Whole tables conflict: two transactions that update different rows
+  of a table do, whereas inserts of `VALUES` read nothing. The guarantee needs every writing transaction to be
+  serializable. Outside of a block, an `INSERT` into a table that its own query reads runs the query first and
+  releases its latches before it writes, so it belongs into a serializable block as well. Reads of other branches
+  are refused (0A000), since their later writes are not checked. The log records a refused commit as a
+  rollback. The tests compare random interleavings with the serial execution in the order of the commits.
 * **Databases**: `tardisdb` exists, others are created with `CREATE DATABASE` and dropped with `DROP
   DATABASE [IF EXISTS]` (not while a session uses them); connecting to another one is an error, as in
   PostgreSQL. Catalog (TardisDB has no `information_schema`): `SHOW DATABASES`, `SHOW TABLES`,

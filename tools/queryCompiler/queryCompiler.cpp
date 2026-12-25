@@ -75,6 +75,7 @@ namespace QueryCompiler {
     /// in the snapshot. VERSION ALL, DESCENDANTS and LEAVES select committed branches only, as they are
     /// when the statement runs. Statements that change the catalog would survive a rollback, and writes
     /// of other branches would not be merged at commit: neither runs.
+    /// A serializable transaction notes the tables it reads and reads no other branch, whose later writes its commit would not check.
     void confine(semanticalAnalysis::SQLParserResult & statement, const Transaction & transaction, Database & db) {
         using OpType = semanticalAnalysis::SQLParserResult::OpType;
         auto redirect = [&](std::string & version) {
@@ -90,6 +91,14 @@ namespace QueryCompiler {
                 throw TransactionError("25001", tag + " of branch " + relation.version + " cannot run inside a transaction of branch " + transaction.branch);
             }
         };
+        const bool serializable = (transaction.isolation == Isolation::Serializable);
+        auto note = [&](const semanticalAnalysis::Relation & relation) {
+            if (!serializable) return;
+            if (!relation.versionScope.empty() || relation.version != transaction.snapshot) {
+                throw TransactionError("0A000", "a serializable transaction of branch " + transaction.branch + " cannot read other branches of table " + relation.name);
+            }
+            transaction.reads.insert(relation.name);
+        };
         std::function<void(semanticalAnalysis::SelectStatement &)> select = [&](semanticalAnalysis::SelectStatement & stmt) {
             for (auto & relation : stmt.relations) {
                 if (relation.subquery) {
@@ -102,6 +111,7 @@ namespace QueryCompiler {
                     redirect(relation.version);
                     for (auto & version : relation.versionSet) redirect(version);
                 }
+                note(relation);
             }
         };
         switch (statement.opType) {
@@ -109,8 +119,14 @@ namespace QueryCompiler {
                 select(*statement.selectStmt);
                 break;
             case OpType::Insert: write(statement.insertStmt->relation, "INSERT"); break;
-            case OpType::Update: write(statement.updateStmt->relation, "UPDATE"); break;
-            case OpType::Delete: write(statement.deleteStmt->relation, "DELETE"); break;
+            case OpType::Update:
+                write(statement.updateStmt->relation, "UPDATE");
+                note(statement.updateStmt->relation);
+                break;
+            case OpType::Delete:
+                write(statement.deleteStmt->relation, "DELETE");
+                note(statement.deleteStmt->relation);
+                break;
             default:
                 throw TransactionError("25001", "only SELECT, INSERT, UPDATE and DELETE run inside a transaction");
         }
@@ -350,13 +366,13 @@ namespace QueryCompiler {
 
     } // end anonymous namespace
 
-    Transaction beginTransaction(Database & db, const std::string & branch) {
+    Transaction beginTransaction(Database & db, const std::string & branch, Isolation isolation) {
         static std::atomic<uint64_t> transactions(0);
         TransactionLatch latch(db);
         auto parent = db._branchMapping.find(branch);
         if (parent == db._branchMapping.end()) throw TransactionError("3D000", "branch \"" + branch + "\" does not exist");
         // identifiers do not begin with an underscore
-        Transaction transaction{branch, "_tx" + std::to_string(++transactions)};
+        Transaction transaction{branch, "_tx" + std::to_string(++transactions), isolation, {}};
         branch_id_t snapshot = db.createBranch(transaction.snapshot, parent->second);
         db._branches.at(snapshot)->transaction = true;
         Wal::append(db, Wal::record(Wal::Begin, {transaction.snapshot, branch}));
@@ -365,15 +381,35 @@ namespace QueryCompiler {
 
     void commitTransaction(Database & db, const Transaction & transaction) {
         MergeResult result;
+        std::string stale; // a table a serializable transaction read and another wrote
         {
             TransactionLatch latch(db);
             const branch_id_t snapshot = db._branchMapping.at(transaction.snapshot);
-            result = merge_branch(db, snapshot, db._branches.at(snapshot)->parent_id, MergePolicy::FirstCommitterWins);
-            drop_branches(db, {snapshot});
-            // the replay merges as the commit did, also with its conflicts
-            Wal::append(db, Wal::record(Wal::Commit, {transaction.snapshot}));
+            const branch_id_t parent = db._branches.at(snapshot)->parent_id;
+            // one that wrote nothing is serializable at its BEGIN
+            if (transaction.isolation == Isolation::Serializable && !transaction.reads.empty() && wrote_since_split(db, snapshot, parent)) {
+                for (auto & name : transaction.reads) {
+                    Table * table = db.getTable(name);
+                    if (table == nullptr || !changed_since_split(*table, parent, snapshot)) continue;
+                    drop_branches(db, {snapshot});
+                    // the replay knows no reads: for it, the transaction rolled back
+                    Wal::append(db, Wal::record(Wal::Rollback, {transaction.snapshot}));
+                    stale = name;
+                    break;
+                }
+            }
+            if (stale.empty()) {
+                result = merge_branch(db, snapshot, parent, MergePolicy::FirstCommitterWins);
+                drop_branches(db, {snapshot});
+                // the replay merges as the commit did, also with its conflicts
+                Wal::append(db, Wal::record(Wal::Commit, {transaction.snapshot}));
+            }
         }
         Wal::awaitDurable();
+        if (!stale.empty()) {
+            throw TransactionError("40001", "could not serialize access due to read/write dependencies among transactions; the transaction was rolled back (table " +
+                                            stale + ", which it read, was written since its BEGIN)");
+        }
         if (!result.conflicts.empty()) {
             const size_t shown = std::min<size_t>(result.conflicts.size(), 10);
             std::string message = "could not serialize access due to concurrent update; the transaction was rolled back (" +
