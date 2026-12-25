@@ -612,82 +612,11 @@ namespace QueryCompiler {
         return "?column?";
     }
 
-    std::string arrayFunctionName(Native::Sql::Arrays::Function function) {
-        static const char * names[] = {"array", "subscript", "slice", "array_append", "array_prepend", "array_cat",
-            "array_length", "array_lower", "array_upper", "array_ndims", "array_dims", "cardinality", "array_position",
-            "array_positions", "array_remove", "array_replace", "array_fill", "array_to_string", "string_to_array",
-            "trim_array", "@>", "<@", "&&", "any", "all", "=", "elementwise", "**", "kroneckerproduct", "transpose",
-            "map", "softmax", "softmaxcce", "softmaxccep", "highestposition", "unbroadcast"};
-        const auto i = static_cast<size_t>(function);
-        return i < sizeof(names) / sizeof(names[0]) ? names[i] : "array_function";
-    }
-
     /// \returns The name of a Native::Sql::Arrays::MapOp
     const char * mapName(int op) {
         static const char * names[] = {"abs", "sig", "relu", "relup", "tanh", "exp", "ln", "log", "sqrt", "sin", "cos",
                                        "floor", "ceil", "round", "trunc", "sign"};
         return names[op];
-    }
-
-    /// \returns The expression in SQL
-    std::string expression(const LE::Expression & e) {
-        auto binary = [](const LE::BinaryOperator & b, const char * op) {
-            return "(" + expression(b.getLeftChild()) + " " + op + " " + expression(b.getRightChild()) + ")";
-        };
-        if (auto * c = dynamic_cast<const LE::Comparison *>(&e)) {
-            static const char * ops[] = {"<", "<=", "=", ">=", ">"};
-            return binary(*c, ops[static_cast<int>(c->_mode)]);
-        }
-        if (auto * b = dynamic_cast<const LE::And *>(&e)) return binary(*b, "AND");
-        if (auto * b = dynamic_cast<const LE::Or *>(&e)) return binary(*b, "OR");
-        if (auto * b = dynamic_cast<const LE::Addition *>(&e)) return binary(*b, "+");
-        if (auto * b = dynamic_cast<const LE::Subtraction *>(&e)) return binary(*b, "-");
-        if (auto * b = dynamic_cast<const LE::Multiplication *>(&e)) return binary(*b, "*");
-        if (auto * b = dynamic_cast<const LE::Division *>(&e)) return binary(*b, "/");
-        if (auto * n = dynamic_cast<const LE::Not *>(&e)) return "(NOT " + expression(n->getChild()) + ")";
-        if (auto * n = dynamic_cast<const LE::IsNull *>(&e)) return "(" + expression(n->getChild()) + (n->_negated ? " IS NOT NULL)" : " IS NULL)");
-        if (auto * c = dynamic_cast<const LE::Cast *>(&e)) return expression(c->getChild()) + "::" + Sql::getName(Sql::toNotNullableTy(c->_destType));
-        if (auto * i = dynamic_cast<const LE::Identifier *>(&e)) return iuName(i->_iu);
-        if (auto * c = dynamic_cast<const LE::Constant *>(&e)) {
-            if (c->_value == Native::Sql::nullLiteral) return "NULL";
-            const auto id = c->_type.typeID;
-            const bool quoted = id == Sql::SqlType::TypeID::TextID || id == Sql::SqlType::TypeID::VarcharID || id == Sql::SqlType::TypeID::CharID ||
-                                id == Sql::SqlType::TypeID::DateID || id == Sql::SqlType::TypeID::TimestampID || id == Sql::SqlType::TypeID::ArrayID;
-            return quoted ? "'" + c->_value + "'" : c->_value;
-        }
-        if (dynamic_cast<const LE::NullConstant *>(&e)) return "NULL";
-        if (dynamic_cast<const LE::Random *>(&e)) return "random()";
-        if (auto * c = dynamic_cast<const LE::Case *>(&e)) {
-            std::string out = "CASE";
-            for (size_t i = 0; i < c->_conditions.size(); ++i) out += " WHEN " + expression(*c->_conditions[i]) + " THEN " + expression(*c->_values[i]);
-            return out + " ELSE " + expression(*c->_values.back()) + " END";
-        }
-        if (auto * x = dynamic_cast<const LE::Extreme *>(&e)) {
-            std::string out = x->_greatest ? "greatest(" : "least(";
-            for (size_t i = 0; i < x->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*x->_arguments[i]);
-            return out + ")";
-        }
-        if (auto * o = dynamic_cast<const LE::IntegerOperation *>(&e)) return binary(*o, o->symbol());
-        if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) {
-            std::string out = "coalesce(";
-            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*c->_arguments[i]);
-            return out + ")";
-        }
-        if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) {
-            std::string out = expression(*c->_lambda) + "(";
-            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + (c->_arguments[i] ? expression(*c->_arguments[i]) : std::string("_"));
-            return out + ")";
-        }
-        if (auto * l = dynamic_cast<const LE::Let *>(&e)) return expression(*l->_body);
-        if (auto * f = dynamic_cast<const LE::ArrayFunction *>(&e)) {
-            if (f->_function == Native::Sql::Arrays::Function::Map) {
-                return std::string(mapName(std::stoi(dynamic_cast<const LE::Constant &>(*f->_arguments.at(1))._value))) + "(" + expression(*f->_arguments[0]) + ")";
-            }
-            std::string out = arrayFunctionName(f->_function) + "(";
-            for (size_t i = 0; i < f->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*f->_arguments[i]);
-            return out + ")";
-        }
-        return "?";
     }
 
     /// \returns The name of the type as a cast takes it
@@ -717,11 +646,18 @@ namespace QueryCompiler {
         return out + "'";
     }
 
-    /// \returns The expression in SQL that the analyser reads back as it (VERBOSE): constants with their types, functions of arrays and strings by their names
-    std::string sqlExpression(const LE::Expression & e) {
+    /// \returns The expression in SQL that the analyser reads back as it if \p exact (VERBOSE: constants with their types), else a shorter one to read
+    std::string expression(const LE::Expression & e, bool exact = false) {
         using F = Native::Sql::Arrays::Function;
-        auto binary = [](const LE::BinaryOperator & b, const char * op) {
-            return "(" + sqlExpression(b.getLeftChild()) + " " + op + " " + sqlExpression(b.getRightChild()) + ")";
+        auto text = [exact](const LE::Expression & part) { return expression(part, exact); };
+        auto list = [&](const std::vector<LE::exp_op_t> & parts) {
+            std::string out;
+            for (size_t i = 0; i < parts.size(); ++i) out += (i ? ", " : "") + (parts[i] ? text(*parts[i]) : std::string("_")); // _: an argument that a lambda leaves open
+            return out;
+        };
+        auto call = [&](const std::string & name, const std::vector<LE::exp_op_t> & arguments) { return name + "(" + list(arguments) + ")"; };
+        auto binary = [&](const LE::BinaryOperator & b, const char * op) {
+            return "(" + text(b.getLeftChild()) + " " + op + " " + text(b.getRightChild()) + ")";
         };
         if (auto * c = dynamic_cast<const LE::Comparison *>(&e)) {
             static const char * ops[] = {"<", "<=", "=", ">=", ">"};
@@ -733,58 +669,51 @@ namespace QueryCompiler {
         if (auto * b = dynamic_cast<const LE::Subtraction *>(&e)) return binary(*b, "-");
         if (auto * b = dynamic_cast<const LE::Multiplication *>(&e)) return binary(*b, "*");
         if (auto * b = dynamic_cast<const LE::Division *>(&e)) return binary(*b, "/");
-        if (auto * n = dynamic_cast<const LE::Not *>(&e)) return "(NOT " + sqlExpression(n->getChild()) + ")";
-        if (auto * n = dynamic_cast<const LE::IsNull *>(&e)) return "(" + sqlExpression(n->getChild()) + (n->_negated ? " IS NOT NULL)" : " IS NULL)");
-        if (auto * c = dynamic_cast<const LE::Cast *>(&e)) return "CAST(" + sqlExpression(c->getChild()) + " AS " + sqlType(c->_destType) + ")";
+        if (auto * n = dynamic_cast<const LE::Not *>(&e)) return "(NOT " + text(n->getChild()) + ")";
+        if (auto * n = dynamic_cast<const LE::IsNull *>(&e)) return "(" + text(n->getChild()) + (n->_negated ? " IS NOT NULL)" : " IS NULL)");
+        if (auto * c = dynamic_cast<const LE::Cast *>(&e)) {
+            return exact ? "CAST(" + text(c->getChild()) + " AS " + sqlType(c->_destType) + ")" : text(c->getChild()) + "::" + Sql::getName(Sql::toNotNullableTy(c->_destType));
+        }
         if (auto * i = dynamic_cast<const LE::Identifier *>(&e)) return iuName(i->_iu);
         if (auto * c = dynamic_cast<const LE::Constant *>(&e)) {
-            return "CAST(" + (c->_value == Native::Sql::nullLiteral ? std::string("NULL") : literal(c->_value)) + " AS " + sqlType(c->_type) + ")";
+            using ID = Sql::SqlType::TypeID;
+            const auto id = c->_type.typeID;
+            const bool quoted = exact || id == ID::TextID || id == ID::VarcharID || id == ID::CharID || id == ID::DateID || id == ID::TimestampID || id == ID::ArrayID;
+            const std::string value = c->_value == Native::Sql::nullLiteral ? "NULL" : quoted ? literal(c->_value) : c->_value;
+            return exact ? "CAST(" + value + " AS " + sqlType(c->_type) + ")" : value;
         }
         if (dynamic_cast<const LE::NullConstant *>(&e)) return "NULL";
         if (dynamic_cast<const LE::Random *>(&e)) return "random()";
-        auto call = [](const std::string & name, const std::vector<LE::exp_op_t> & arguments, size_t count) {
-            std::string out = name + "(";
-            for (size_t i = 0; i < count; ++i) out += (i ? ", " : "") + sqlExpression(*arguments[i]);
-            return out + ")";
-        };
         if (auto * c = dynamic_cast<const LE::Case *>(&e)) {
             std::string out = "CASE";
-            for (size_t i = 0; i < c->_conditions.size(); ++i) out += " WHEN " + sqlExpression(*c->_conditions[i]) + " THEN " + sqlExpression(*c->_values[i]);
-            return out + " ELSE " + sqlExpression(*c->_values.back()) + " END";
+            for (size_t i = 0; i < c->_conditions.size(); ++i) out += " WHEN " + text(*c->_conditions[i]) + " THEN " + text(*c->_values[i]);
+            return out + " ELSE " + text(*c->_values.back()) + " END";
         }
-        if (auto * x = dynamic_cast<const LE::Extreme *>(&e)) {
-            std::string out = x->_greatest ? "greatest(" : "least(";
-            for (size_t i = 0; i < x->_arguments.size(); ++i) out += (i ? ", " : "") + sqlExpression(*x->_arguments[i]);
-            return out + ")";
-        }
+        if (auto * x = dynamic_cast<const LE::Extreme *>(&e)) return call(x->_greatest ? "greatest" : "least", x->_arguments);
         if (auto * o = dynamic_cast<const LE::IntegerOperation *>(&e)) return binary(*o, o->symbol());
-        if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) return call("coalesce", c->_arguments, c->_arguments.size());
-        if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) {
-            std::string out = sqlExpression(*c->_lambda) + "(";
-            for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + (c->_arguments[i] ? sqlExpression(*c->_arguments[i]) : std::string("_"));
-            return out + ")";
-        }
+        if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) return call("coalesce", c->_arguments);
+        if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) return call(text(*c->_lambda), c->_arguments);
+        if (auto * l = dynamic_cast<const LE::Let *>(&e); l != nullptr && !exact) return text(*l->_body); // the names of its values are not printed
         auto * f = dynamic_cast<const LE::ArrayFunction *>(&e);
-        if (f == nullptr) throw std::runtime_error("EXPLAIN VERBOSE cannot print an expression");
+        if (f == nullptr) {
+            if (exact) throw std::runtime_error("EXPLAIN VERBOSE cannot print an expression");
+            return "?";
+        }
         const auto & a = f->_arguments;
         auto code = [&](size_t i) { return std::stoi(dynamic_cast<const LE::Constant &>(*a.at(i))._value); };
-        auto all = [&](const std::string & name) { return call(name, a, a.size()); };
-        auto infix = [&](const char * op) { return "(" + sqlExpression(*a[0]) + " " + op + " " + sqlExpression(*a[1]) + ")"; };
+        auto all = [&](const std::string & name) { return call(name, a); };
+        auto infix = [&](const char * op) { return "(" + text(*a[0]) + " " + op + " " + text(*a[1]) + ")"; };
         // an array to subscript: a name, or an expression in parentheses
-        auto subscripted = [&]() { return dynamic_cast<const LE::Identifier *>(a[0].get()) ? sqlExpression(*a[0]) : "(" + sqlExpression(*a[0]) + ")"; };
+        auto subscripted = [&]() { return dynamic_cast<const LE::Identifier *>(a[0].get()) ? text(*a[0]) : "(" + text(*a[0]) + ")"; };
         auto bound = [&](size_t i, int32_t omitted) {
             auto * c = dynamic_cast<const LE::Constant *>(a[i].get());
-            return (c != nullptr && c->_value == std::to_string(omitted)) ? std::string() : sqlExpression(*a[i]);
+            return (c != nullptr && c->_value == std::to_string(omitted)) ? std::string() : text(*a[i]);
         };
         switch (f->_function) {
-            case F::Construct: {
-                std::string out = "ARRAY[";
-                for (size_t i = 0; i < a.size(); ++i) out += (i ? ", " : "") + sqlExpression(*a[i]);
-                return out + "]";
-            }
+            case F::Construct: return "ARRAY[" + list(a) + "]";
             case F::Subscript: {
                 std::string out = subscripted();
-                for (size_t i = 1; i < a.size(); ++i) out += "[" + sqlExpression(*a[i]) + "]";
+                for (size_t i = 1; i < a.size(); ++i) out += "[" + text(*a[i]) + "]";
                 return out;
             }
             case F::Slice: {
@@ -814,7 +743,7 @@ namespace QueryCompiler {
             case F::Overlaps: return infix("&&");
             case F::AnyCompare: case F::AllCompare: {
                 static const char * ops[] = {"<", "<=", "=", ">=", ">", "<>"};
-                return "(" + sqlExpression(*a[0]) + " " + ops[code(2)] + (f->_function == F::AnyCompare ? " ANY (" : " ALL (") + sqlExpression(*a[1]) + "))";
+                return "(" + text(*a[0]) + " " + ops[code(2)] + (f->_function == F::AnyCompare ? " ANY (" : " ALL (") + text(*a[1]) + "))";
             }
             case F::Equals: return infix("=");
             case F::Elementwise: {
@@ -824,7 +753,7 @@ namespace QueryCompiler {
             case F::MatrixProduct: return infix("**");
             case F::Kronecker: return all("kroneckerproduct");
             case F::Transpose: return all("transpose");
-            case F::Map: return call(mapName(code(1)), a, 1);
+            case F::Map: return std::string(mapName(code(1))) + "(" + text(*a[0]) + ")";
             case F::Softmax: return all("softmax");
             case F::SoftmaxCce: return all("softmaxcce");
             case F::SoftmaxCceP: return all("softmaxccep");
@@ -849,7 +778,7 @@ namespace QueryCompiler {
             case F::ConcatWs: return all("concat_ws");
             case F::ConcatOp: return infix("||");
         }
-        throw std::runtime_error("EXPLAIN VERBOSE cannot print a function of arrays");
+        throw std::runtime_error("EXPLAIN cannot print a function of arrays");
     }
 
     /// \returns The bytes in hexadecimal digits
@@ -904,7 +833,7 @@ namespace QueryCompiler {
         auto type = [&](const std::string & name) { field("Node Type", quote(name)); };
         const L::Operator & logical = op.getLogicalOperator();
         const bool v = verbose();
-        auto text = [v](const LE::Expression & e) { return v ? sqlExpression(e) : expression(e); };
+        auto text = [v](const LE::Expression & e) { return expression(e, v); };
         // VERBOSE: what the operator passes on, the computed values first
         auto output = [&](std::vector<std::string> computed, const iu_set_t & passed) {
             if (!v) return;
@@ -936,7 +865,7 @@ namespace QueryCompiler {
             type("Map");
             std::vector<std::string> outputs;
             for (auto & mapping : dynamic_cast<const L::Map &>(logical)._mappings) {
-                outputs.push_back(v ? sqlExpression(*mapping.exp) + " AS " + iuName(mapping.src) : expression(*mapping.exp));
+                outputs.push_back(text(*mapping.exp) + (v ? " AS " + iuName(mapping.src) : ""));
             }
             if (v) output(outputs, passedOn(logical));
             else field("Output", list(outputs));

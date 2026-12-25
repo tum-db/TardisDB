@@ -108,6 +108,15 @@ namespace {
         EXPECT_TRUE(has(b, "\"Node Type\": \"Branch Aggregation\"") && has(b, "\"Aggregates\": [\"sum(x)\"]")) << b;
     }
 
+    TEST_F(ExplainTest, Expressions) {
+        // functions and operators of arrays and strings as SQL writes them; constants without their types, unless VERBOSE
+        const std::string p = plan("EXPLAIN SELECT upper(name), ARRAY[x, 1][2], ARRAY[1.5, x] * 2, name || 'it''s' FROM t WHERE g = ANY (ARRAY[1, 2]);");
+        for (const char * part : {"upper(name)", "(ARRAY[x, 1])[2]", " * 2)", "'it''s'", " = ANY ("}) EXPECT_NE(p.find(part), std::string::npos) << part << " in " << p;
+        EXPECT_EQ(p.find("CAST("), std::string::npos) << p;
+        const std::string v = plan("EXPLAIN (VERBOSE, FORMAT JSON) SELECT x + 1 FROM t;");
+        EXPECT_NE(v.find("(x + CAST('1' AS integer)) AS "), std::string::npos) << v;
+    }
+
     TEST_F(ExplainTest, Errors) {
         EXPECT_THROW(exec("EXPLAIN CREATE TABLE z ( a integer );"), std::exception);
         EXPECT_THROW(exec("EXPLAIN DROP BRANCH master;"), std::exception);
