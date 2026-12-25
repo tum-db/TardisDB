@@ -229,6 +229,10 @@ relations on equalities null-extend in a hash join, `FROM t AS a` names a relati
 `test/subquery_join_test.cpp`); `LIMIT` and `OFFSET` end any query, `INSERT INTO t [(columns)] SELECT ...` inserts its rows (in the plan of the query, unless it reads `t` or is a `WITH`, set operation, `ORDER BY` or `LIMIT`), `*` may
 stand among other items of the select list, `random()` gives a number in [0, 1) per row, and `CREATE
 TABLE IF NOT EXISTS` leaves an existing table (`test/script_syntax_test.cpp`).
+`CASE` (with conditions or an operand), `greatest`, `least`, `floor`, `ceil`, `round`, `trunc`, `sign`, `power`, `mod`, the
+operators `%`, `<<`, `>>`, `&`, `|`, `#` and `~` of integers, `SELECT DISTINCT`, `GROUP BY` of expressions, aliases and positions,
+aggregates of `DISTINCT` values, `FILTER (WHERE ...)`, `mode() WITHIN GROUP (ORDER BY ...)`, `CROSS JOIN LATERAL (VALUES ...) AS v(a, b)`
+over the relations before it, and names in double quotes compute what PostgreSQL does (`test/sql_coverage_test.cpp`).
 Arrays of numbers have linear algebra (`**` for matrix products, `transpose`,
 `kroneckerproduct`, `sig`, `softmax`, ...), computed without BLAS (`test/linear_algebra_test.cpp`);
 `exp`, `ln`, `log` (base 10, or `log(b, x)`), `sqrt`, `sin` and `cos` take numbers and arrays, element

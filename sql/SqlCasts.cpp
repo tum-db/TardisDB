@@ -90,6 +90,8 @@ value_op_t castInteger(const Value & value, SqlType target, Context)
     auto & codeGen = getThreadLocalCodeGen();
     llvm::Value * raw = value.getLLVMValue();
     switch (target.typeID) {
+        case TypeID::BoolID:
+            return Bool::fromRawValues({ codeGen->CreateICmpNE(raw, codeGen->getInt32(0)) });
         case TypeID::LongIntegerID:
             return LongInteger::fromRawValues({ codeGen->CreateSExt(raw, codeGen->getInt64Ty()) });
         case TypeID::DoubleID:
@@ -102,6 +104,13 @@ value_op_t castInteger(const Value & value, SqlType target, Context)
         default:
             unreachable();
     }
+}
+
+/// true as 1, false as 0
+value_op_t castBool(const Value & value, SqlType, Context)
+{
+    auto & codeGen = getThreadLocalCodeGen();
+    return Integer::fromRawValues({ codeGen->CreateZExt(value.getLLVMValue(), codeGen->getInt32Ty()) });
 }
 
 value_op_t castLongInteger(const Value & value, SqlType target, Context)
@@ -367,6 +376,11 @@ const std::vector<Cast> integerCasts = {
         {TypeID::LongIntegerID, Context::Implicit, &castInteger},
         {TypeID::NumericID, Context::Implicit, &castInteger},
         {TypeID::DoubleID, Context::Implicit, &castInteger},
+        {TypeID::BoolID, Context::Explicit, &castInteger},
+        TO_STRINGS,
+};
+const std::vector<Cast> boolCasts = {
+        {TypeID::IntegerID, Context::Explicit, &castBool},
         TO_STRINGS,
 };
 const std::vector<Cast> longIntegerCasts = {
@@ -405,7 +419,7 @@ const std::vector<Cast> textCasts = {
         {TypeID::CharID, Context::Assignment, &castString},
         FROM_STRINGS,
 };
-const std::vector<Cast> otherCasts = { TO_STRINGS }; // of booleans, dates, timestamps, arrays and lambdas
+const std::vector<Cast> otherCasts = { TO_STRINGS }; // of dates, timestamps, arrays and lambdas
 const std::vector<Cast> noCasts;
 
 } // namespace
@@ -414,13 +428,14 @@ const std::vector<Cast> & castTable(TypeID source)
 {
     switch (source) {
         case TypeID::IntegerID: return integerCasts;
+        case TypeID::BoolID: return boolCasts;
         case TypeID::LongIntegerID: return longIntegerCasts;
         case TypeID::NumericID: return numericCasts;
         case TypeID::DoubleID: return doubleCasts;
         case TypeID::CharID: return charCasts;
         case TypeID::VarcharID: return varcharCasts;
         case TypeID::TextID: return textCasts;
-        case TypeID::BoolID: case TypeID::DateID: case TypeID::TimestampID: case TypeID::ArrayID: case TypeID::LambdaID: return otherCasts;
+        case TypeID::DateID: case TypeID::TimestampID: case TypeID::ArrayID: case TypeID::LambdaID: return otherCasts;
         default: return noCasts;
     }
 }

@@ -96,7 +96,7 @@ namespace tardisParser {
     struct Token {
         Type type;
         std::string value;
-        bool quoted = false; // a string literal
+        bool quoted = false; // a string literal, or an identifier in double quotes (never a word of SQL)
         std::string cast;    // the type of a skipped cast of a string literal ('5'::integer)
 
         Token(Type type, std::string value) : type(type), value(value) {}
@@ -130,6 +130,9 @@ namespace tardisParser {
         bool keepCasts(bool keep) { bool previous = _keepCasts; _keepCasts = keep; return previous; }
 
     private:
+        /// Reads an identifier in double quotes; \returns its name
+        std::string quotedName();
+
         std::istream &_in;
         std::vector<Token> _tokens;
         bool _keepCasts = false;

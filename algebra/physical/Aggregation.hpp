@@ -21,11 +21,13 @@ namespace Physical {
 class Aggregation : public UnaryOperator {
 public:
     struct ArrayList;
+    struct ValueCounts;
 
-    /// The runtime state: the sums of arrays and the lists of array_agg, the arena of their results, and the groups of the workers
+    /// The runtime state: the sums of arrays, the lists of array_agg and the values of mode and of DISTINCT, the arena of their results, and the groups of the workers
     struct State : public ExecutionResource {
         std::vector<std::unique_ptr<Native::Sql::Arrays::NumberArray>> arrays;
         std::vector<std::unique_ptr<ArrayList>> lists;
+        std::vector<std::unique_ptr<ValueCounts>> values;
         std::vector<bool> arrayInputs;                    // per aggregate
         std::mutex arraysLatch;
         Native::Sql::Arrays::Arena * arena = nullptr;
@@ -71,6 +73,13 @@ private:
     void merge(cg_voidptr_t dst, cg_voidptr_t src);
 
     void emitGroup(cg_voidptr_t group);
+
+    /// Whether the state of the aggregate is the counts of its values (ValueCounts): mode, or of DISTINCT values
+    bool countsValues(size_t aggregate) const;
+
+    /// A call of the runtime with the value of the aggregate's input, NULL or not: \p function(state, aggregate, slot, value, null)
+    template<typename F>
+    void addToRuntime(F * function, size_t aggregate, const Sql::Value & input, llvm::Value * slot);
 
     llvm::Value * field(cg_voidptr_t group, unsigned index);
 

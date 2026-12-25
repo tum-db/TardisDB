@@ -223,7 +223,7 @@ void addNumbers(NumberArray & sum, const NumberArray & add);
 Handle fromNumbers(const NumberArray & numbers, Arena * arena);
 
 enum class ElementwiseOp : int32_t { Add, Sub, Mul, Div, Pow };
-enum class MapOp : int32_t { Abs, Sig, Relu, ReluP, Tanh, Exp, Ln, Log10, Sqrt, Sin, Cos };
+enum class MapOp : int32_t { Abs, Sig, Relu, ReluP, Tanh, Exp, Ln, Log10, Sqrt, Sin, Cos, Floor, Ceil, Round, Trunc, Sign };
 
 /// x op y and f(x) of numbers
 double elementwise(ElementwiseOp op, double x, double y);

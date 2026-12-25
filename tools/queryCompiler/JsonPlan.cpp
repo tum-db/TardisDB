@@ -541,25 +541,26 @@ private:
             keys.push_back({iu, _context.iuFactory.createIU(iu->sqlType)});
             built.scope[name] = keys.back().output;
         }
-        static const std::regex aggregate(R"(^([a-z_]+)\((.*)\) AS ([A-Za-z_][A-Za-z0-9_]*)$)");
+        static const std::regex aggregate(R"(^([a-z_]+)\((DISTINCT )?(.*?)( DESC)?\) AS ([A-Za-z_][A-Za-z0-9_]*)$)");
         static const std::unordered_map<std::string, Function> functions = {{"count", Function::Count}, {"sum", Function::Sum}, {"avg", Function::Avg},
-                                                                           {"min", Function::Min}, {"max", Function::Max}, {"array_agg", Function::ArrayAgg}};
+                                                                           {"min", Function::Min}, {"max", Function::Max}, {"array_agg", Function::ArrayAgg}, {"mode", Function::Mode}};
         std::vector<L::Aggregation::Aggregate> aggregates;
         for (auto & entry : texts(node, "Aggregates")) {
             std::smatch match;
             if (!std::regex_match(entry, match, aggregate) || functions.count(match[1]) == 0) {
                 fail("the aggregate \"" + entry + "\" is not of the form f(x) AS name: write the plan with EXPLAIN (VERBOSE, FORMAT JSON)");
             }
-            const bool star = match[2] == "*";
+            const bool star = match[3] == "*", distinct = match[2].matched, descending = match[4].matched;
             if (star && match[1] != "count") fail("the aggregate \"" + entry + "\" takes no *");
             const Function function = star ? Function::CountAll : functions.at(match[1]);
-            iu_p_t argument = star ? nullptr : lookup(input.scope, match[2], node);
+            iu_p_t argument = star ? nullptr : lookup(input.scope, match[3], node);
             Sql::SqlType result;
+            if (distinct && (star || argument->sqlType.typeID == Sql::SqlType::TypeID::ArrayID)) fail("the aggregate \"" + entry + "\" takes no DISTINCT");
             if (!L::Aggregation::aggregateType(function, star ? Sql::getIntegerTy() : Sql::toNotNullableTy(argument->sqlType), result)) {
                 fail("the aggregate \"" + entry + "\" does not take its argument");
             }
-            aggregates.push_back({function, argument, _context.iuFactory.createIU(result)});
-            built.scope[match[3]] = aggregates.back().output;
+            aggregates.push_back({function, argument, _context.iuFactory.createIU(result), distinct, descending});
+            built.scope[match[5]] = aggregates.back().output;
         }
         built.outputs = texts(node, "Output");
         for (auto & name : built.outputs) lookup(built.scope, name, node);

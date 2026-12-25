@@ -3,6 +3,8 @@
 #include "codegen/LLVMCompat.hpp"
 
 #include <cstddef>
+#include <functional>
+#include <map>
 #include <random>
 
 #include <llvm/IR/Intrinsics.h>
@@ -45,6 +47,120 @@ Sql::value_op_t Coalesce::evaluate(const iu_value_mapping_t & values)
         missing.EndIf();
     }
     return Sql::Value::load(slot, type);
+}
+
+/// Stores a value into a slot of the type (with a NULL indicator, if that is nullable)
+static void storeAs(Sql::value_op_t value, Sql::SqlType type, llvm::Value * slot)
+{
+    if (type.nullable && !Sql::isNullable(*value)) value = Sql::NullableValue::create(*value, cg_bool_t(false));
+    value->store(slot);
+}
+
+Sql::value_op_t Case::evaluate(const iu_value_mapping_t & values)
+{
+    auto & codeGen = getThreadLocalCodeGen();
+    const Sql::SqlType type = getType();
+    llvm::Value * slot = Sql::genEntryAlloca(Sql::toLLVMTy(type));
+    std::function<void(size_t)> branch = [&](size_t i) {
+        if (i == _conditions.size()) {
+            storeAs(_values[i]->evaluate(values), type, slot);
+            return;
+        }
+        Sql::value_op_t condition = _conditions[i]->evaluate(values);
+        llvm::Value * holds;
+        if (Sql::isNullable(*condition)) {
+            // NULL is not true
+            auto & nullable = static_cast<const Sql::NullableValue &>(*condition);
+            holds = codeGen->CreateAnd(codeGen->CreateNot(nullable.isNull()), nullable.getValue().getLLVMValue());
+        } else {
+            holds = condition->getLLVMValue();
+        }
+        IfGen when((cg_bool_t(holds)));
+        {
+            storeAs(_values[i]->evaluate(values), type, slot);
+        }
+        when.Else();
+        {
+            branch(i + 1);
+        }
+        when.EndIf();
+    };
+    branch(0);
+    return Sql::Value::load(slot, type);
+}
+
+Sql::value_op_t Extreme::evaluate(const iu_value_mapping_t & values)
+{
+    // a slot of the result, NULL until an argument is not
+    const Sql::SqlType type = Sql::toNullableTy(getType()), plain = Sql::toNotNullableTy(type);
+    llvm::Value * slot = Sql::genEntryAlloca(Sql::toLLVMTy(type));
+    Sql::NullableValue::getNull(type)->store(slot);
+    for (auto & argument : _arguments) {
+        Sql::value_op_t value = argument->evaluate(values);
+        auto update = [&](const Sql::Value & candidate) {
+            Sql::value_op_t best = Sql::Value::load(slot, type);
+            auto & nullable = static_cast<const Sql::NullableValue &>(*best);
+            IfGen first(nullable.isNull());
+            {
+                storeAs(candidate.clone(), type, slot);
+            }
+            first.Else();
+            {
+                IfGen better(candidate.compare(nullable.getValue(), _greatest ? Sql::ComparisonMode::gtr : Sql::ComparisonMode::less));
+                {
+                    storeAs(candidate.clone(), type, slot);
+                }
+                better.EndIf();
+            }
+            first.EndIf();
+        };
+        if (!Sql::isNullable(*value)) {
+            update(*value);
+            continue;
+        }
+        auto & nullable = static_cast<const Sql::NullableValue &>(*value);
+        IfGen present(!nullable.isNull());
+        {
+            update(nullable.getValue());
+        }
+        present.EndIf();
+    }
+    Sql::value_op_t result = Sql::Value::load(slot, type);
+    if (getType().nullable) return result;
+    return static_cast<const Sql::NullableValue &>(*result).getValue().clone();
+}
+
+Sql::value_op_t IntegerOperation::evaluate(const iu_value_mapping_t & values)
+{
+    auto & codeGen = getThreadLocalCodeGen();
+    Sql::value_op_t left = _left->evaluate(values), right = _right->evaluate(values);
+    return Sql::Utils::nullHandler([&](const Sql::Value & l, const Sql::Value & r) {
+        llvm::Value * a = l.getLLVMValue(), * b = r.getLLVMValue();
+        llvm::Type * type = a->getType();
+        const unsigned bits = type->getIntegerBitWidth();
+        // the bits of the count that the width of a takes, as PostgreSQL on x86
+        auto count = [&]() { return codeGen->CreateAnd(codeGen->CreateZExtOrTrunc(b, type), llvm::ConstantInt::get(type, bits - 1)); };
+        llvm::Value * raw = nullptr;
+        switch (_operation) {
+            case Operation::ShiftLeft: raw = codeGen->CreateShl(a, count()); break;
+            case Operation::ShiftRight: raw = codeGen->CreateAShr(a, count()); break;
+            case Operation::And: raw = codeGen->CreateAnd(a, b); break;
+            case Operation::Or: raw = codeGen->CreateOr(a, b); break;
+            case Operation::Xor: raw = codeGen->CreateXor(a, b); break;
+            case Operation::Modulo: {
+                IfGen zero((cg_bool_t(codeGen->CreateICmpEQ(b, llvm::ConstantInt::get(type, 0)))));
+                {
+                    Sql::Operators::genRuntimeError("division by zero");
+                }
+                zero.EndIf();
+                // by 1 instead of 0 (after the error) and of -1 (whose remainder of the smallest integer would trap): both 0
+                llvm::Value * trivial = codeGen->CreateICmpULE(codeGen->CreateAdd(b, llvm::ConstantInt::get(type, 1)), llvm::ConstantInt::get(type, 1));
+                raw = codeGen->CreateSRem(a, codeGen->CreateSelect(trivial, llvm::ConstantInt::get(type, 1), b));
+                break;
+            }
+        }
+        return Sql::Value::fromRawValues({raw}, l.type);
+    }, *left, *right, getType());
 }
 
 //-----------------------------------------------------------------------------
@@ -103,9 +219,14 @@ Sql::value_op_t ArrayFunction::evaluateNumber(const iu_value_mapping_t & values)
     Sql::value_op_t result;
     if (numbers == 1) {
         result = Sql::Utils::nullHandler([&](const Sql::Value & x) {
-            if (op->getSExtValue() == static_cast<int64_t>(MapOp::Abs)) {
-                llvm::Function * fabs = llvm::Intrinsic::getDeclaration(&codeGen.getCurrentModuleGen().getModule(), llvm::Intrinsic::fabs, {doubleTy});
-                return Sql::Double::fromRawValues({codeGen->CreateCall(fabs, {x.getLLVMValue()})});
+            static const std::map<int64_t, llvm::Intrinsic::ID> intrinsics = {
+                    {static_cast<int64_t>(MapOp::Abs), llvm::Intrinsic::fabs}, {static_cast<int64_t>(MapOp::Floor), llvm::Intrinsic::floor},
+                    {static_cast<int64_t>(MapOp::Ceil), llvm::Intrinsic::ceil}, {static_cast<int64_t>(MapOp::Round), llvm::Intrinsic::rint},
+                    {static_cast<int64_t>(MapOp::Trunc), llvm::Intrinsic::trunc}};
+            auto intrinsic = intrinsics.find(op->getSExtValue());
+            if (intrinsic != intrinsics.end()) {
+                llvm::Function * function = llvm::Intrinsic::getDeclaration(&codeGen.getCurrentModuleGen().getModule(), intrinsic->second, {doubleTy});
+                return Sql::Double::fromRawValues({codeGen->CreateCall(function, {x.getLLVMValue()})});
             }
             auto * type = llvm::FunctionType::get(doubleTy, {codeGen->getInt32Ty(), doubleTy}, false);
             return Sql::Double::fromRawValues({codeGen.CreateCall(&Native::Sql::Arrays::mapNumber, type, {op, x.getLLVMValue()})});

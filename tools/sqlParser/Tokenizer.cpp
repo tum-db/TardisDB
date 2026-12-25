@@ -53,7 +53,8 @@ namespace tardisParser {
         if (tok.type == Type::op) return true;
         // comparisons, and the operators of arrays
         static const std::set<std::string> comparisons = {"=", "<", "<=", ">", ">=", "<>", "!=", "@>", "<@", "&&", "||",
-                                                          "**", "^", "@"}; // ** ^ @: of linear algebra
+                                                          "**", "^", "@", // of linear algebra
+                                                          "<<", ">>", "&", "|", "#", "~", "%"}; // of integers
         if (comparisons.count(tok.value) > 0) {
             tok.type = Type::op;
             return true;
@@ -168,6 +169,21 @@ namespace tardisParser {
         return last.equalsControlSymbol(controlSymbols::closeBracket) || last.equalsControlSymbol(controlSymbols::closeSquare);
     }
 
+    std::string Tokenizer::quotedName() {
+        _in.get();
+        std::string name;
+        for (int c = _in.get(); ; c = _in.get()) {
+            if (c == EOF) throw std::runtime_error("unterminated quoted identifier");
+            if (c == '"') {
+                if (_in.peek() != '"') break;
+                _in.get();
+            }
+            name += static_cast<char>(c);
+        }
+        if (name.empty()) throw std::runtime_error("zero-length delimited identifier");
+        return name;
+    }
+
     const Token &Tokenizer::next() {
         std::stringstream ss;
         if (_ended) {
@@ -192,6 +208,19 @@ namespace tardisParser {
             _tokens.emplace_back(Type::literal, value);
             _tokens.back().quoted = true;
             _tokens.back().cast = cast;
+            return _tokens.back();
+        }
+
+        // a quoted identifier, also qualified ("t"."c"); "" stands for a quote
+        if (_in.peek() == '"') {
+            std::string name = quotedName();
+            while (_in.peek() == '.') {
+                name += static_cast<char>(_in.get());
+                if (_in.peek() == '"') { name += quotedName(); continue; }
+                while (std::isalnum(_in.peek()) || _in.peek() == '_') name += static_cast<char>(_in.get());
+            }
+            _tokens.emplace_back(Type::identifier, name);
+            _tokens.back().quoted = true;
             return _tokens.back();
         }
 
@@ -232,21 +261,28 @@ namespace tardisParser {
                 }
                 ss << static_cast<char>(c);
                 break;
-            } else if (c == '<' || c == '>' || c == '=' || c == '!' || c == '@' || c == '^' ||
-                       ((c == '&' || c == '|' || c == '*') && _in.peek() == c)) {
+            } else if (c == '"' && i > 0) {
+                _in.putback(c);
+                if (ss.str().back() != '.') break;
+                // the quoted name after t.
+                _tokens.emplace_back(Type::identifier, ss.str() + quotedName());
+                _tokens.back().quoted = true;
+                return _tokens.back();
+            } else if (c == '<' || c == '>' || c == '=' || c == '!' || c == '@' || c == '^' || c == '%' || c == '&' || c == '|' || c == '#' || c == '~' ||
+                       (c == '*' && _in.peek() == c)) {
                 // a comparison or an operator ends the token before it: a>=5 is a, >=, 5
                 if (i > 0) {
                     _in.putback(c);
                 } else {
                     ss << static_cast<char>(c);
                     int n = _in.peek();
-                    if ((c == '<' && (n == '=' || n == '>' || n == '@')) || ((c == '>' || c == '!') && n == '=') ||
-                        (c == '@' && n == '>') || c == '&' || c == '|' || c == '*') {
+                    if ((c == '<' && (n == '=' || n == '>' || n == '@' || n == '<')) || (c == '>' && (n == '=' || n == '>')) || (c == '!' && n == '=') ||
+                        (c == '@' && n == '>') || ((c == '&' || c == '|') && n == c) || c == '*') {
                         ss << static_cast<char>(_in.get());
                     }
                 }
                 break;
-            } else if (c == '-' && _in.peek() == '-' && !(i > 0 && ss.str().front() == '"')) {
+            } else if (c == '-' && _in.peek() == '-') {
                 // a comment, to the end of the line; at the end of the input it ends the statement
                 while (_in.peek() != EOF && _in.peek() != '\n') _in.get();
                 if (_in.peek() == EOF) _ended = true;
@@ -256,7 +292,7 @@ namespace tardisParser {
                     return _tokens.back();
                 }
                 continue;
-            } else if ((c == '+' || c == '-' || c == '/') && !(i > 0 && ss.str().front() == '"')) {
+            } else if (c == '+' || c == '-' || c == '/') {
                 // + - / end the token before them (a-1 is a, -, 1), except the sign of an exponent (1e-5)
                 if (i > 0) {
                     if (c != '/' && isExponent(ss.str())) { ss << static_cast<char>(c); i++; continue; }

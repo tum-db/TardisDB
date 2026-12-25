@@ -190,6 +190,7 @@ namespace tardisParser {
         std::vector<std::string> versionSet;
         std::shared_ptr<SelectStatement> subquery;   // as semanticalAnalysis::Relation (set after parsing)
         std::vector<std::string> subqueryColumns;
+        std::vector<std::vector<sqlExpressions::Node>> lateralRows; // of LATERAL ( VALUES ... ), over the relations before it
         bool nullExtended = false;                   // by an outer join with the other relation, on the condition
         sqlExpressions::node_p_t on;
     };
@@ -246,9 +247,10 @@ namespace tardisParser {
         std::vector<Table> relations;
         std::vector<std::pair<Column,Column>> joinConditions;
         std::vector<std::pair<Column,std::string>> selections;
-        std::vector<Column> groupBy;
+        std::vector<Column> groupBy; // columns, or expressions (also the position of an item of the select list)
         std::vector<Predicate> predicates;
         sqlExpressions::node_p_t having; // the condition of HAVING, if any
+        bool distinct = false;           // SELECT DISTINCT
     };
     struct UpdateStatement {
         Table relation;

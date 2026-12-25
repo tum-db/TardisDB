@@ -440,6 +440,72 @@ public:
     }
 };
 
+/// CASE WHEN condition THEN value ... ELSE value END: the value of the first condition that is true, else the last (all values in the type of the result)
+class Case : public Expression {
+public:
+    Sql::SqlType _type;
+    std::vector<exp_op_t> _conditions;
+    std::vector<exp_op_t> _values; // per condition, then that of ELSE
+
+    Case(Sql::SqlType type, std::vector<exp_op_t> conditions, std::vector<exp_op_t> values) :
+            _type(type), _conditions(std::move(conditions)), _values(std::move(values))
+    { }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _type;
+    }
+};
+
+/// greatest(a, b, ...) and least(a, b, ...) of the arguments that are not NULL (in the type of the result)
+class Extreme : public Expression {
+public:
+    Sql::SqlType _type;
+    bool _greatest;
+    std::vector<exp_op_t> _arguments;
+
+    Extreme(Sql::SqlType type, bool greatest, std::vector<exp_op_t> arguments) : _type(type), _greatest(greatest), _arguments(std::move(arguments)) { }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _type;
+    }
+};
+
+/// a << b, a >> b (b an integer), a & b, a | b, a # b (exclusive or) and a % b of two integers or bigints, a % b also of two numerics of one type
+class IntegerOperation : public BinaryOperator {
+public:
+    enum class Operation { ShiftLeft, ShiftRight, And, Or, Xor, Modulo };
+
+    Operation _operation;
+
+    IntegerOperation(Operation operation, exp_op_t left, exp_op_t right) :
+            BinaryOperator(std::move(left), std::move(right)), _operation(operation), _type(_left->getType())
+    {
+        _type.nullable = _left->getType().nullable || _right->getType().nullable;
+    }
+
+    void accept(ExpressionVisitor & visitor) override;
+
+    Sql::SqlType getType() const override
+    {
+        return _type;
+    }
+
+    const char * symbol() const
+    {
+        static const char * symbols[] = {"<<", ">>", "&", "|", "#", "%"};
+        return symbols[static_cast<int>(_operation)];
+    }
+
+private:
+    Sql::SqlType _type;
+};
+
 /// random(): a double precision in [0, 1), another at each evaluation
 class Random : public Expression {
 public:
@@ -516,6 +582,9 @@ public:
     virtual void visit(ArrayFunction & exp) = 0;
     virtual void visit(Random & exp) = 0;
     virtual void visit(Coalesce & exp) = 0;
+    virtual void visit(Case & exp) = 0;
+    virtual void visit(Extreme & exp) = 0;
+    virtual void visit(IntegerOperation & exp) = 0;
     virtual void visit(LambdaCall & exp) = 0;
     virtual void visit(Let & exp) = 0;
 };

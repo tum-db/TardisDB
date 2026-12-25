@@ -372,6 +372,53 @@ private:
     std::vector<exp_op_t> _arguments;
 };
 
+/// CASE: the conditions one after the other, until one is true, and only the value that belongs to it
+class Case : public Expression {
+public:
+    Case(Sql::SqlType type, std::vector<exp_op_t> conditions, std::vector<exp_op_t> values) :
+            Expression(type), _conditions(std::move(conditions)), _values(std::move(values))
+    { }
+
+    ~Case() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+private:
+    std::vector<exp_op_t> _conditions;
+    std::vector<exp_op_t> _values;
+};
+
+/// greatest and least: the arguments one after the other, without those that are NULL
+class Extreme : public Expression {
+public:
+    Extreme(Sql::SqlType type, bool greatest, std::vector<exp_op_t> arguments) : Expression(type), _greatest(greatest), _arguments(std::move(arguments)) { }
+
+    ~Extreme() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+private:
+    bool _greatest;
+    std::vector<exp_op_t> _arguments;
+};
+
+/// Shifts, operations on bits and the remainder (of the sign of the dividend)
+class IntegerOperation : public BinaryOperator {
+public:
+    using Operation = Logical::Expressions::IntegerOperation::Operation;
+
+    IntegerOperation(Sql::SqlType type, Operation operation, exp_op_t left, exp_op_t right) :
+            BinaryOperator(type, std::move(left), std::move(right)), _operation(operation)
+    { }
+
+    ~IntegerOperation() override { }
+
+    Sql::value_op_t evaluate(const iu_value_mapping_t & values) override;
+
+private:
+    Operation _operation;
+};
+
 /// lambda(a, b, ...): a call of the function compiled for the lambda (and its arguments of lambda type), or the lambda of the arguments left open; NULL if one of these lambdas is NULL
 class LambdaCall : public Expression {
 public:

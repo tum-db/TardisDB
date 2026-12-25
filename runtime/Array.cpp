@@ -657,6 +657,11 @@ double mapNumber(MapOp op, double x)
             return std::sqrt(x);
         case MapOp::Sin: return std::sin(x);
         case MapOp::Cos: return std::cos(x);
+        case MapOp::Floor: return std::floor(x);
+        case MapOp::Ceil: return std::ceil(x);
+        case MapOp::Round: return std::rint(x); // half to even, as PostgreSQL rounds a double precision
+        case MapOp::Trunc: return std::trunc(x);
+        case MapOp::Sign: return x > 0 ? 1 : x < 0 ? -1 : x;
     }
     return 0;
 }

@@ -72,7 +72,7 @@ namespace tardisParser {
     using sqlExpressions::Node;
 
     static bool isWordToken(const Token & token, const char * word) {
-        if (token.type != Type::identifier && token.type != Type::keyword) return false;
+        if ((token.type != Type::identifier && token.type != Type::keyword) || token.quoted) return false;
         std::string value = token.value;
         std::transform(value.begin(), value.end(), value.begin(), ::tolower);
         return value == word;
@@ -246,7 +246,8 @@ namespace tardisParser {
         Node other() {
             Node l = prefixOther();
             while (_token.type == Type::op && (_token.value == "||" || _token.value == "@>" || _token.value == "<@" ||
-                                               _token.value == "&&" || _token.value == "**")) {
+                                               _token.value == "&&" || _token.value == "**" || _token.value == "<<" || _token.value == ">>" ||
+                                               _token.value == "&" || _token.value == "|" || _token.value == "#")) {
                 std::string op = _token.value;
                 advance();
                 l = make(Node::Kind::Operator, op, {std::move(l), prefixOther()});
@@ -254,8 +255,14 @@ namespace tardisParser {
             return l;
         }
 
-        /// @ x (absolute values): a prefix operator of the precedence of the other operators
+        /// @ x (absolute values) and ~ x (its bits inverted): prefix operators of the precedence of the other operators
         Node prefixOther() {
+            if (_token.type == Type::op && _token.value == "~") {
+                advance();
+                Node ones = make(Node::Kind::Literal, "", {});
+                ones.value = "-1";
+                return make(Node::Kind::Operator, "#", {prefixOther(), std::move(ones)});
+            }
             if (_token.type == Type::op && _token.value == "@") {
                 advance();
                 return make(Node::Kind::Operator, "@", {prefixOther()});
@@ -275,8 +282,9 @@ namespace tardisParser {
 
         Node multiplicative() {
             Node l = power();
-            while (symbol(controlSymbols::star) || bare("/")) {
-                std::string op = symbol(controlSymbols::star) ? "*" : "/";
+            const auto isModulo = [this]() { return _token.type == Type::op && _token.value == "%"; };
+            while (symbol(controlSymbols::star) || bare("/") || isModulo()) {
+                std::string op = symbol(controlSymbols::star) ? "*" : isModulo() ? "%" : "/";
                 advance();
                 l = make(Node::Kind::Operator, op, {std::move(l), power()});
             }
@@ -512,6 +520,69 @@ namespace tardisParser {
             return call;
         }
 
+        /// CASE [ operand ] WHEN ... THEN ... [ ELSE ... ] END after CASE; with an operand, each WHEN is a value that equals it
+        Node caseExpression() {
+            Node n = make(Node::Kind::Case, "case", {});
+            std::vector<Node> operand;
+            if (!word("when")) operand.push_back(disjunction());
+            while (word("when")) {
+                advance();
+                Node condition = disjunction();
+                if (!operand.empty()) condition = make(Node::Kind::Operator, "=", {operand.front(), std::move(condition)});
+                n.children.push_back(std::move(condition));
+                if (!word("then")) throw syntactical_error("Expected THEN in CASE, found '" + _token.value + "'");
+                advance();
+                n.children.push_back(disjunction());
+            }
+            if (n.children.empty()) throw syntactical_error("Expected WHEN in CASE, found '" + _token.value + "'");
+            if (word("else")) {
+                advance();
+                n.children.push_back(disjunction());
+            }
+            if (!word("end")) throw syntactical_error("Expected END of CASE, found '" + _token.value + "'");
+            advance();
+            return n;
+        }
+
+        /// WITHIN GROUP ( ORDER BY value ) of mode() and FILTER ( WHERE condition ) of an aggregate, whose other values are NULL, after a call
+        Node aggregated(Node call) {
+            if (word("within")) {
+                if (call.name != "mode" || !call.children.empty()) throw syntactical_error("WITHIN GROUP of " + call.name + " is not supported (only of mode())");
+                advance();
+                if (!_token.equalsKeyword(Keyword::Group)) throw syntactical_error("Expected GROUP after WITHIN, found '" + _token.value + "'");
+                advance();
+                expect(controlSymbols::openBracket);
+                if (!word("order")) throw syntactical_error("Expected ORDER BY after WITHIN GROUP, found '" + _token.value + "'");
+                advance();
+                if (!word("by")) throw syntactical_error("Expected BY after ORDER, found '" + _token.value + "'");
+                advance();
+                call.children.push_back(disjunction());
+                if (word("asc") || word("desc")) {
+                    if (word("desc")) call.value = "desc";
+                    advance();
+                }
+                expect(controlSymbols::closeBracket);
+            } else if (call.name == "mode" && call.children.empty() && call.value.empty()) {
+                throw syntactical_error("Expected WITHIN GROUP ( ORDER BY ... ) after mode()");
+            }
+            if (word("filter") && sqlExpressions::isAggregate(call.name)) {
+                if (call.name == "array_agg") throw syntactical_error("FILTER of array_agg is not supported");
+                advance();
+                expect(controlSymbols::openBracket);
+                if (!_token.equalsKeyword(Keyword::Where)) throw syntactical_error("Expected WHERE after FILTER, found '" + _token.value + "'");
+                advance();
+                Node condition = disjunction();
+                expect(controlSymbols::closeBracket);
+                Node value;
+                value.value = "1";
+                if (call.value == "*") call.value.clear();
+                else if (call.children.size() == 1) value = std::move(call.children.front());
+                else throw syntactical_error("the aggregate " + call.name + " takes one argument");
+                call.children = {make(Node::Kind::Case, "case", {std::move(condition), std::move(value)})};
+            }
+            return over(std::move(call));
+        }
+
         /// lambda ( x , y ) expression, at its '('
         Node lambda() {
             Node n = make(Node::Kind::Lambda, "", {});
@@ -577,6 +648,7 @@ namespace tardisParser {
             if (_token.type == Type::identifier) {
                 Token name = _token;
                 advance();
+                if (isWordToken(name, "case")) return caseExpression();
                 if (isWordToken(name, "array") && symbol(controlSymbols::openSquare)) {
                     advance();
                     return arrayConstructor();
@@ -602,17 +674,22 @@ namespace tardisParser {
                         call.value = "*";
                         advance();
                         expect(controlSymbols::closeBracket);
-                        return over(std::move(call));
+                        return aggregated(std::move(call));
                     }
                     if (symbol(controlSymbols::closeBracket)) {
                         advance();
-                        return over(std::move(call));
+                        return aggregated(std::move(call));
+                    }
+                    if (word("distinct")) {
+                        if (!sqlExpressions::isAggregate(call.name)) throw syntactical_error("DISTINCT specified, but " + call.name + " is not an aggregate function");
+                        call.distinct = true;
+                        advance();
                     }
                     for (;;) {
                         call.children.push_back(disjunction());
                         if (symbol(controlSymbols::separator)) { advance(); continue; }
                         expect(controlSymbols::closeBracket);
-                        return over(std::move(call));
+                        return aggregated(std::move(call));
                     }
                 }
                 if (name.value.size() > 1 && name.value.back() == '.' && symbol(controlSymbols::star)) {
@@ -631,6 +708,71 @@ namespace tardisParser {
         }
     };
 
+    /// The state by the token \p end after an item of FROM
+    static void afterRelation(Tokenizer & tokenizer, const Token end, ParsingContext & context) {
+        if (end.hasType(Type::delimiter)) context.state = State::Done;
+        else if (end.equalsKeyword(Keyword::Where)) context.state = State::SelectWhere;
+        else if (end.equalsKeyword(Keyword::Group)) context.state = State::SelectGroup;
+        else if (end.equalsKeyword(Keyword::Having)) context.state = State::SelectHaving;
+        else if (end.equalsControlSymbol(controlSymbols::separator)) context.state = State::SelectFromSeparator;
+        else if (!outerJoin(tokenizer, end, context)) throw syntactical_error("Expected WHERE, GROUP, HAVING or the end, found '" + end.value + "'");
+    }
+
+    /// LATERAL ( VALUES ( expression , ... ) , ... ) [AS] alias [ ( column , ... ) ] after LATERAL; \returns false for the table of a subquery, which follows
+    static bool lateralValues(Tokenizer & tokenizer, ParsingContext & context) {
+        Token token = tokenizer.next();
+        Table relation;
+        relation.version = "master";
+        if (!token.equalsControlSymbol(controlSymbols::openBracket)) {
+            if (token.type != Type::identifier) throw syntactical_error("Expected a subquery after LATERAL, found '" + token.value + "'");
+            relation.name = token.value;
+            relation.version = context.defaultBranch;
+            context.selectStmt->relations.push_back(std::move(relation));
+            context.state = State::SelectFromRelationName;
+            return true;
+        }
+        token = tokenizer.next();
+        if (!token.equalsKeyword(Keyword::Values)) throw syntactical_error("Expected VALUES or SELECT after LATERAL (, found '" + token.value + "'");
+        do {
+            token = tokenizer.next();
+            if (!token.equalsControlSymbol(controlSymbols::openBracket)) throw syntactical_error("Expected '(' of a row of VALUES, found '" + token.value + "'");
+            std::vector<Node> row;
+            do {
+                ExpressionParser parser(tokenizer, tokenizer.next());
+                row.push_back(parser.parse());
+                token = parser.token();
+            } while (token.equalsControlSymbol(controlSymbols::separator));
+            if (!token.equalsControlSymbol(controlSymbols::closeBracket)) throw syntactical_error("Expected ',' or ')', found '" + token.value + "'");
+            if (!relation.lateralRows.empty() && relation.lateralRows.front().size() != row.size()) throw syntactical_error("VALUES lists must all be the same length");
+            relation.lateralRows.push_back(std::move(row));
+            token = tokenizer.next();
+        } while (token.equalsControlSymbol(controlSymbols::separator));
+        if (!token.equalsControlSymbol(controlSymbols::closeBracket)) throw syntactical_error("Expected ',' or ')' after a row of VALUES, found '" + token.value + "'");
+        token = tokenizer.next();
+        if (isWordToken(token, "as")) token = tokenizer.next();
+        if (token.type != Type::identifier) throw syntactical_error("Expected an alias of the VALUES of LATERAL, found '" + token.value + "'");
+        relation.name = sqlExpressions::rowsTable(relation.lateralRows.size());
+        relation.alias = token.value;
+        const size_t columns = relation.lateralRows.front().size();
+        context.state = State::SelectFromBindingName;
+        token = tokenizer.next();
+        if (token.equalsControlSymbol(controlSymbols::openBracket)) {
+            for (const Token & name : readList(tokenizer)) {
+                if (name.type != Type::identifier) throw syntactical_error("Expected column name, found '" + name.value + "'");
+                relation.subqueryColumns.push_back(name.value);
+            }
+            if (relation.subqueryColumns.size() > columns) throw syntactical_error("table \"" + relation.alias + "\" has " + std::to_string(columns) + " columns available but " +
+                                                                                    std::to_string(relation.subqueryColumns.size()) + " columns specified");
+            context.selectStmt->relations.push_back(std::move(relation));
+        } else {
+            context.selectStmt->relations.push_back(std::move(relation));
+            afterRelation(tokenizer, token, context);
+        }
+        auto & names = context.selectStmt->relations.back().subqueryColumns;
+        while (names.size() < columns) names.push_back("column" + std::to_string(names.size() + 1));
+        return true;
+    }
+
     /// The condition after ON of the outer join, of the relation it null-extends; the state after it by the token that follows
     static void outerCondition(Tokenizer & tokenizer, ParsingContext & context) {
         auto & relations = context.selectStmt->relations;
@@ -640,13 +782,7 @@ namespace tardisParser {
         Table & extended = context.outerJoin == "left" ? relations.back() : relations[relations.size() - 2];
         extended.nullExtended = true;
         extended.on = std::make_shared<Node>(std::move(condition));
-        const Token end = parser.token();
-        if (end.hasType(Type::delimiter)) context.state = State::Done;
-        else if (end.equalsKeyword(Keyword::Where)) context.state = State::SelectWhere;
-        else if (end.equalsKeyword(Keyword::Group)) context.state = State::SelectGroup;
-        else if (end.equalsKeyword(Keyword::Having)) context.state = State::SelectHaving;
-        else if (end.equalsControlSymbol(controlSymbols::separator)) context.state = State::SelectFromSeparator;
-        else if (!outerJoin(tokenizer, end, context)) throw syntactical_error("Expected WHERE, GROUP, HAVING or the end after ON, found '" + end.value + "'");
+        afterRelation(tokenizer, parser.token(), context);
     }
 
     /// A constant without its cast ('5'::integer is 5, as TardisDB types constants by their context)
@@ -701,6 +837,11 @@ namespace tardisParser {
             case Node::Kind::Array: return "array";
             case Node::Kind::Column: return e.name;
             case Node::Kind::Window: return e.name;
+            case Node::Kind::Case: {
+                // of a column or a function after ELSE, else "case"
+                const std::string name = e.children.size() % 2 == 1 ? outputName(e.children.back()) : std::string();
+                return name.empty() || name == "?column?" ? "case" : name;
+            }
             default: return "?column?";
         }
     }
@@ -862,7 +1003,7 @@ namespace tardisParser {
     static bool isWord(const Token & token, const std::string & word) {
         std::string value = token.value;
         std::transform(value.begin(), value.end(), value.begin(), ::tolower);
-        return (token.type == Type::identifier || token.type == Type::keyword) && value == word;
+        return (token.type == Type::identifier || token.type == Type::keyword) && !token.quoted && value == word;
     }
 
     /// Reads what may follow the name of a type: [] (with an ignored size, as the dimensions, which
@@ -2119,6 +2260,14 @@ namespace tardisParser {
                 //
             case State::Select:
             case State::SelectProjectionAttrSeparator:
+                if (context.state == State::Select && context.selectStmt->projections.empty() && !context.selectStmt->distinct &&
+                    (isWordToken(token, "distinct") || token.equalsKeyword(Keyword::All))) {
+                    context.selectStmt->distinct = isWordToken(token, "distinct");
+                    break;
+                }
+                if (token.equalsKeyword(Keyword::On) && context.selectStmt->distinct && context.selectStmt->projections.empty()) {
+                    throw syntactical_error("SELECT DISTINCT ON is not supported");
+                }
                 if (token.equalsControlSymbol(controlSymbols::star) && context.selectStmt->projections.empty() && context.state == State::Select) {
                     context.state = State::SelectProjectionStar;
                 } else if (token.equalsControlSymbol(controlSymbols::star)) {
@@ -2140,7 +2289,7 @@ namespace tardisParser {
                     if (e.kind == Node::Kind::Column) {
                         column.name = e.name;
                         column.table = e.table;
-                    } else if (e.kind == Node::Kind::Function && aggregates.count(e.name) &&
+                    } else if (e.kind == Node::Kind::Function && aggregates.count(e.name) && !e.distinct &&
                                ((e.name == "count" && e.value == "*") || (e.children.size() == 1 && e.children[0].kind == Node::Kind::Column))) {
                         column.aggregate = e.name;
                         column.name = e.value == "*" ? "*" : e.children[0].name;
@@ -2230,6 +2379,7 @@ namespace tardisParser {
                 break;
             case SelectFrom:
             case SelectFromSeparator:
+                if (isWordToken(token, "lateral") && lateralValues(tokenizer, context)) break;
                 if (token.type == Type::identifier) {
                     context.selectStmt->relations.push_back(Table());
                     context.selectStmt->relations.back().name = token.value;
@@ -2480,14 +2630,22 @@ namespace tardisParser {
                     context.selectStmt->groupBy.push_back(Column());
                     context.selectStmt->groupBy.back().name = Keyword::Branch;
                     context.state = State::SelectGroupByName;
-                } else if (token.type == Type::identifier) {
-                    BindingAttribute columnBinding = parse_binding_attribute(token.value);
-                    context.selectStmt->groupBy.push_back(Column());
-                    context.selectStmt->groupBy.back().name = columnBinding.second;
-                    context.selectStmt->groupBy.back().table = columnBinding.first;
-                    context.state = State::SelectGroupByName;
                 } else {
-                    throw syntactical_error("Expected 'BRANCH' or column name, found '" + token.value + "'");
+                    // a column, the position of an item of the select list, or an expression
+                    ExpressionParser parser(tokenizer, token);
+                    Node key = parser.parse();
+                    context.selectStmt->groupBy.push_back(Column());
+                    if (key.kind == Node::Kind::Column) {
+                        context.selectStmt->groupBy.back().name = key.name;
+                        context.selectStmt->groupBy.back().table = key.table;
+                    } else {
+                        context.selectStmt->groupBy.back().expression = std::make_shared<Node>(std::move(key));
+                    }
+                    const Token & end = parser.token();
+                    if (end.hasType(Type::delimiter)) context.state = State::Done;
+                    else if (end.equalsControlSymbol(controlSymbols::separator)) context.state = State::SelectGroupBySeparator;
+                    else if (end.equalsKeyword(Keyword::Having)) context.state = State::SelectHaving;
+                    else throw syntactical_error("Expected ',', 'HAVING' or the end, found '" + end.value + "'");
                 }
                 break;
             case State::SelectGroupByName:

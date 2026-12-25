@@ -174,6 +174,8 @@ exp_op_t ExpressionAnalyser::analyse(const Node & n, const SqlType * expected)
             throw semantic_sql_error("\"_\" is only allowed as an argument of a lambda call");
         case Kind::Operator:
             return operation(n);
+        case Kind::Case:
+            return caseExpression(n);
         case Kind::Any: {
             // e op ANY (a): the type of the elements, from whichever side is not a constant
             exp_op_t element, array;
@@ -250,7 +252,10 @@ exp_op_t ExpressionAnalyser::analyse(const Node & n, const SqlType * expected)
             }
             SqlType target = toColumnType(spec);
             const Node & value = n.children[0];
-            if (isLiteral(value) || isConstantArray(value)) return constant(value, target);
+            // a constant true as a number, and a number as a boolean, by the casts of their types
+            const SqlType own = isLiteral(value) && !value.quoted ? literalType(value) : Sql::getUnknownTy();
+            const bool truth = (own.typeID == TypeID::BoolID && isNumber(target)) || (isNumber(own) && target.typeID == TypeID::BoolID);
+            if (!truth && (isLiteral(value) || isConstantArray(value))) return constant(value, target);
             exp_op_t e = analyse(value);
             SqlType type = e->getType();
             if (type.typeID == TypeID::UnknownID) return coerce(std::move(e), target, "a cast");
@@ -685,26 +690,26 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
     if (exp_op_t e = linearAlgebraFunction(n)) return e;
     const std::string & name = n.name;
     if (name == "coalesce") {
-        // the common type of the arguments, which constants (and NULL) take
         if (n.children.empty()) throw semantic_sql_error("function coalesce takes at least one argument");
-        SqlType common = Sql::getUnknownTy();
-        auto unify = [&](SqlType t) {
-            if (t.typeID == TypeID::UnknownID) return;
-            if (common.typeID == TypeID::UnknownID) { common = t; return; }
-            if (!commonType(common, t, common)) throw semantic_sql_error("COALESCE types " + typeText(common) + " and " + typeText(t) + " cannot be matched");
-        };
-        for (auto & c : n.children) if (!isLiteral(c)) unify(analyse(c)->getType());
-        for (auto & c : n.children) {
-            if (!isLiteral(c)) continue;
-            const SqlType own = literalType(c);
-            if (common.typeID == TypeID::UnknownID || (isNumber(common) && isNumber(own))) unify(own);
-        }
-        if (common.typeID == TypeID::UnknownID) common = Sql::getTextTy();
-        common = Sql::toNullableTy(common);
-        std::vector<exp_op_t> arguments;
-        for (auto & c : n.children) arguments.push_back(coerce(analyse(c, &common), common, "COALESCE"));
+        std::vector<const Node *> nodes;
+        for (auto & c : n.children) nodes.push_back(&c);
+        SqlType common;
+        std::vector<exp_op_t> arguments = unified(nodes, "COALESCE", common);
         return std::make_unique<Expressions::Coalesce>(common, std::move(arguments));
     }
+    if (name == "greatest" || name == "least") {
+        const std::string what = name == "greatest" ? "GREATEST" : "LEAST";
+        if (n.children.empty()) throw semantic_sql_error("function " + name + " takes at least one argument");
+        std::vector<const Node *> nodes;
+        for (auto & c : n.children) nodes.push_back(&c);
+        SqlType common;
+        std::vector<exp_op_t> arguments = unified(nodes, what, common);
+        if (isArray(common) || common.typeID == TypeID::LambdaID) throw semantic_sql_error(what + " does not take " + typeText(common));
+        // NULL only if all arguments are
+        if (std::any_of(arguments.begin(), arguments.end(), [](const exp_op_t & e) { return !e->getType().nullable; })) common = Sql::toNotNullableTy(common);
+        return std::make_unique<Expressions::Extreme>(common, name == "greatest", std::move(arguments));
+    }
+    if (exp_op_t e = numberFunction(n)) return e;
     const size_t argc = n.children.size();
     auto arity = [&](size_t low, size_t high) {
         if (argc < low || argc > high) throw semantic_sql_error("function " + name + " takes " + std::to_string(low) +
@@ -719,9 +724,7 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
         polymorphic(name, {&a}, {}, arrays, elements, type);
         return std::move(arrays.front());
     };
-    if (name == "count" || name == "sum" || name == "min" || name == "max" || name == "avg") {
-        throw semantic_sql_error("the aggregate " + name + " takes a column here, as in " + name + "(column)");
-    }
+    if (sqlExpressions::isAggregate(name)) throw semantic_sql_error("aggregate functions are not allowed here (" + name + ")");
     if (name == "random") {
         arity(0, 0);
         return std::make_unique<Expressions::Random>();
@@ -842,6 +845,141 @@ exp_op_t ExpressionAnalyser::function(const Node & n)
     throw semantic_sql_error("function " + name + " does not exist");
 }
 
+std::vector<exp_op_t> ExpressionAnalyser::unified(const std::vector<const Node *> & nodes, const std::string & what, SqlType & common)
+{
+    common = Sql::getUnknownTy();
+    auto unify = [&](SqlType t) {
+        if (t.typeID == TypeID::UnknownID) return;
+        if (common.typeID == TypeID::UnknownID) { common = t; return; }
+        if (!commonType(common, t, common)) throw semantic_sql_error(what + " types " + typeText(common) + " and " + typeText(t) + " cannot be matched");
+    };
+    std::vector<exp_op_t> expressions(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        if (isLiteral(*nodes[i])) continue;
+        expressions[i] = analyse(*nodes[i]);
+        unify(expressions[i]->getType());
+    }
+    for (const Node * c : nodes) {
+        if (!isLiteral(*c)) continue;
+        const SqlType own = literalType(*c);
+        if (common.typeID == TypeID::UnknownID || (isNumber(common) && isNumber(own))) unify(own);
+    }
+    if (common.typeID == TypeID::UnknownID) common = Sql::getTextTy();
+    common = Sql::toNullableTy(common);
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        expressions[i] = coerce(expressions[i] ? std::move(expressions[i]) : analyse(*nodes[i], &common), common, what);
+    }
+    return expressions;
+}
+
+exp_op_t ExpressionAnalyser::booleanArgument(const Node & n, const std::string & what)
+{
+    const SqlType boolean = Sql::getBoolTy();
+    exp_op_t e = analyse(n, isLiteral(n) ? &boolean : nullptr);
+    if (e->getType().typeID != TypeID::BoolID && e->getType().typeID != TypeID::UnknownID) {
+        throw semantic_sql_error("argument of " + what + " must be type boolean, not " + typeText(e->getType()));
+    }
+    return coerce(std::move(e), boolean, what);
+}
+
+exp_op_t ExpressionAnalyser::caseExpression(const Node & n)
+{
+    std::vector<exp_op_t> conditions;
+    std::vector<const Node *> values;
+    for (size_t i = 0; i + 1 < n.children.size(); i += 2) {
+        conditions.push_back(booleanArgument(n.children[i], "CASE/WHEN"));
+        values.push_back(&n.children[i + 1]);
+    }
+    Node null;
+    null.value = Native::Sql::nullLiteral;
+    values.push_back(n.children.size() % 2 == 1 ? &n.children.back() : &null);
+    SqlType common;
+    std::vector<exp_op_t> expressions = unified(values, "CASE", common);
+    if (std::none_of(expressions.begin(), expressions.end(), [](const exp_op_t & e) { return e->getType().nullable; })) common = Sql::toNotNullableTy(common);
+    return std::make_unique<Expressions::Case>(common, std::move(conditions), std::move(expressions));
+}
+
+exp_op_t ExpressionAnalyser::integerOperation(const Node & n)
+{
+    using Operation = Expressions::IntegerOperation::Operation;
+    static const std::map<std::string, Operation> operations = {{"<<", Operation::ShiftLeft}, {">>", Operation::ShiftRight}, {"&", Operation::And},
+                                                                {"|", Operation::Or}, {"#", Operation::Xor}, {"%", Operation::Modulo}};
+    const Operation operation = operations.at(n.name);
+    const std::string what = "operator " + n.name;
+    // a count(*), a numeric without digits behind the point, is a bigint
+    auto integer = [&](exp_op_t e) {
+        const SqlType type = e->getType();
+        if (type.typeID == TypeID::NumericID && type.numericLayout.precision == 0) {
+            return Expressions::castIfNeeded(std::move(e), Sql::getLongIntegerTy(type.nullable), Sql::Casts::Context::Explicit);
+        }
+        if (type.typeID != TypeID::IntegerID && type.typeID != TypeID::LongIntegerID) throw semantic_sql_error(what + " takes integers, not " + typeText(type));
+        return e;
+    };
+    if (operation == Operation::ShiftLeft || operation == Operation::ShiftRight) {
+        exp_op_t left = analyse(n.children[0]);
+        if (left->getType().typeID == TypeID::UnknownID) left = coerce(std::move(left), Sql::getIntegerTy(), what);
+        left = integer(std::move(left));
+        return std::make_unique<Expressions::IntegerOperation>(operation, std::move(left), integerArgument(n.children[1], what));
+    }
+    auto pair = typedPair(n.children[0], n.children[1], what);
+    const SqlType type = pair.first->getType();
+    if (operation == Operation::Modulo && type.typeID == TypeID::NumericID) {
+        return std::make_unique<Expressions::IntegerOperation>(operation, std::move(pair.first), std::move(pair.second));
+    }
+    exp_op_t left = integer(std::move(pair.first)), right = integer(std::move(pair.second));
+    return std::make_unique<Expressions::IntegerOperation>(operation, std::move(left), std::move(right));
+}
+
+exp_op_t ExpressionAnalyser::numberFunction(const Node & n)
+{
+    const std::string & name = n.name;
+    const size_t argc = n.children.size();
+    auto arity = [&](size_t low, size_t high) {
+        if (argc < low || argc > high) throw semantic_sql_error("function " + name + " takes " + std::to_string(low) + (high > low ? " or " + std::to_string(high) : "") +
+                                                                " argument" + (high > 1 ? "s" : ""));
+    };
+    auto operation = [&](const char * op) {
+        arity(2, 2);
+        Node operation;
+        operation.kind = Kind::Operator;
+        operation.name = op;
+        operation.children = n.children;
+        return analyse(operation);
+    };
+    if (name == "power" || name == "pow") return operation("^");
+    if (name == "mod") return operation("%");
+    static const std::map<std::string, MapOp> maps = {{"floor", MapOp::Floor}, {"ceil", MapOp::Ceil}, {"ceiling", MapOp::Ceil}, {"round", MapOp::Round},
+                                                      {"trunc", MapOp::Trunc}, {"sign", MapOp::Sign}};
+    auto map = maps.find(name);
+    if (map == maps.end()) return nullptr;
+    arity(1, name == "round" ? 2 : 1);
+    if (name == "round") {
+        // to digits behind the point, and of a numeric: as a numeric, half away from zero
+        size_t digits = 0;
+        if (argc == 2) {
+            const Node & d = n.children[1];
+            if (!isLiteral(d) || literalType(d).typeID != TypeID::IntegerID || std::stoi(d.value) < 0 || std::stoi(d.value) > 15) {
+                throw semantic_sql_error("round takes a constant number of digits, from 0 to 15");
+            }
+            digits = std::stoul(d.value);
+        }
+        exp_op_t value = analyse(n.children[0]);
+        const SqlType type = value->getType();
+        if (argc == 2 && !isNumber(type) && type.typeID != TypeID::UnknownID) throw semantic_sql_error("function round takes numbers, not " + typeText(type));
+        if (type.typeID == TypeID::NumericID || (argc == 2 && isNumber(type))) {
+            return Expressions::castIfNeeded(std::move(value), Sql::getNumericTy(18, static_cast<uint8_t>(digits), type.nullable), Sql::Casts::Context::Explicit);
+        }
+    }
+    exp_op_t x = numericArgument(n.children[0], "function " + name);
+    const SqlType result = isArray(x->getType()) ? Sql::getArrayTy(Sql::getDoubleTy(), true) : Sql::getDoubleTy(true);
+    Node code;
+    code.value = std::to_string(static_cast<int32_t>(map->second));
+    std::vector<exp_op_t> arguments;
+    arguments.push_back(std::move(x));
+    arguments.push_back(constant(code, Sql::getIntegerTy()));
+    return std::make_unique<Expressions::ArrayFunction>(Function::Map, result, std::move(arguments));
+}
+
 exp_op_t ExpressionAnalyser::anyText(const Node & n)
 {
     // a value of any type as its text, as concat and || take it
@@ -856,15 +994,7 @@ exp_op_t ExpressionAnalyser::anyText(const Node & n)
 exp_op_t ExpressionAnalyser::operation(const Node & n)
 {
     const std::string & op = n.name;
-    SqlType boolean = Sql::getBoolTy();
-    auto condition = [&](const Node & c) {
-        exp_op_t e = analyse(c, isLiteral(c) ? &boolean : nullptr);
-        if (e->getType().typeID != TypeID::BoolID && e->getType().typeID != TypeID::UnknownID) {
-            throw semantic_sql_error("argument of " + (op == "not" ? std::string("NOT") : op == "and" ? std::string("AND") : std::string("OR")) +
-                                     " must be type boolean, not " + typeText(e->getType()));
-        }
-        return coerce(std::move(e), boolean, op);
-    };
+    auto condition = [&](const Node & c) { return booleanArgument(c, op == "not" ? "NOT" : op == "and" ? "AND" : "OR"); };
     if (op == "and") return std::make_unique<Expressions::And>(condition(n.children[0]), condition(n.children[1]));
     if (op == "or") return std::make_unique<Expressions::Or>(condition(n.children[0]), condition(n.children[1]));
     if (op == "not") return std::make_unique<Expressions::Not>(condition(n.children[0]));
@@ -879,6 +1009,7 @@ exp_op_t ExpressionAnalyser::operation(const Node & n)
         return std::make_unique<Expressions::Subtraction>(constant(zero, e->getType()), std::move(e));
     }
     if (op == "**" || op == "^" || op == "@") return arrayArithmetic(n);
+    if (op == "<<" || op == ">>" || op == "&" || op == "|" || op == "#" || op == "%") return integerOperation(n);
     if (op == "+" || op == "-" || op == "*" || op == "/") {
         if (exp_op_t e = arrayArithmetic(n)) return e;
         auto pair = typedPair(n.children[0], n.children[1], "operator " + op);

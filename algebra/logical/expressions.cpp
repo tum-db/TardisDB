@@ -80,6 +80,21 @@ void Coalesce::accept(ExpressionVisitor & visitor)
     visitor.visit(*this);
 }
 
+void Case::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
+void Extreme::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
+void IntegerOperation::accept(ExpressionVisitor & visitor)
+{
+    visitor.visit(*this);
+}
+
 void LambdaCall::accept(ExpressionVisitor & visitor)
 {
     visitor.visit(*this);

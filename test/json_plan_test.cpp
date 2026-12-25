@@ -146,6 +146,14 @@ namespace {
              "count(*) OVER (), avg(x) OVER (ORDER BY a RANGE BETWEEN 2 PRECEDING AND 2 FOLLOWING) FROM t;");
     }
 
+    TEST_F(JsonPlanTest, CasesAndDistinct) {
+        same("SELECT a, CASE WHEN b > 2 THEN 'x' WHEN x < 0 THEN s END, greatest(a, b, 4), least(x, n), a >> 1, a << 2, a & 5, a | 8, a # 3, a % 4 FROM t;");
+        same("SELECT a, floor(x), ceil(x), round(x), trunc(x), sign(x), round(n, 1), CAST(b > 2 AS integer) FROM t;");
+        same("SELECT count(DISTINCT b), sum(DISTINCT b), mode() WITHIN GROUP (ORDER BY b), mode() WITHIN GROUP (ORDER BY a DESC), count(*) FILTER (WHERE b = 4) FROM t;");
+        same("SELECT a % 3, count(DISTINCT s) FROM t GROUP BY a % 3;");
+        same("SELECT DISTINCT b FROM t;");
+    }
+
     TEST_F(JsonPlanTest, OrderAndLimit) {
         same("SELECT a, b FROM t ORDER BY b DESC NULLS LAST, a;", true);
         same("SELECT a, b FROM t ORDER BY b NULLS FIRST LIMIT 2 OFFSET 1;", true);

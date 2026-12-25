@@ -32,6 +32,17 @@ std::string quoted(const std::string & text)
     return out + "'";
 }
 
+/// \returns The name as an identifier, in double quotes if it needs them
+std::string identifier(const std::string & name)
+{
+    const bool plain = name == "*" || (!name.empty() && !std::isdigit(static_cast<unsigned char>(name[0])) && name[0] != '_' &&
+                       std::all_of(name.begin(), name.end(), [](unsigned char c) { return std::isalnum(c) || c == '_' || c < 0x20; }));
+    if (plain) return name;
+    std::string out = "\"";
+    for (char c : name) out += c == '"' ? std::string("\"\"") : std::string(1, c);
+    return out + "\"";
+}
+
 std::string upper(std::string text)
 {
     std::transform(text.begin(), text.end(), text.begin(), ::toupper);
@@ -44,7 +55,7 @@ int binaryPrecedence(const std::string & op)
     if (op == "and") return And;
     if (op == "=" || op == "<>" || op == "<" || op == "<=" || op == ">" || op == ">=") return Comparison;
     if (op == "+" || op == "-") return Additive;
-    if (op == "*" || op == "/") return Multiplicative;
+    if (op == "*" || op == "/" || op == "%") return Multiplicative;
     return op == "^" ? Power : Other;
 }
 
@@ -60,7 +71,7 @@ std::pair<std::string, int> text(const Node & n)
 {
     const auto & c = n.children;
     switch (n.kind) {
-        case Kind::Column: return {n.table.empty() ? n.name : n.table + "." + n.name, Primary};
+        case Kind::Column: return {n.table.empty() ? identifier(n.name) : identifier(n.table) + "." + identifier(n.name), Primary};
         case Kind::Literal:
             if (n.value == Native::Sql::nullLiteral) return {"NULL", Primary};
             if (n.quoted) return {quoted(n.value), Primary};
@@ -75,7 +86,15 @@ std::pair<std::string, int> text(const Node & n)
             }
             return {out, Primary};
         }
-        case Kind::Function: return {(n.table.empty() ? n.name : n.table) + "(" + (n.value == "*" ? std::string("*") : join(c)) + ")", Primary};
+        case Kind::Function:
+            if (n.name == "mode" && c.size() == 1) return {"mode() WITHIN GROUP (ORDER BY " + print(c[0], Or) + (n.value == "desc" ? " DESC)" : ")"), Primary};
+            return {(n.table.empty() ? n.name : n.table) + "(" + (n.value == "*" ? std::string("*") : (n.distinct ? "DISTINCT " : "") + join(c)) + ")", Primary};
+        case Kind::Case: {
+            std::string out = "CASE";
+            for (size_t i = 0; i + 1 < c.size(); i += 2) out += " WHEN " + print(c[i], Or) + " THEN " + print(c[i + 1], Or);
+            if (c.size() % 2 == 1) out += " ELSE " + print(c.back(), Or);
+            return {out + " END", Primary};
+        }
         case Kind::Operator: {
             if (c.size() == 1) {
                 if (n.name == "is null" || n.name == "is not null") return {print(c[0], Other) + " " + upper(n.name), Comparison};
@@ -116,5 +135,10 @@ std::string print(const Node & n, int outer)
 } // namespace
 
 std::string toSql(const Node & n) { return print(n, Or); }
+
+bool isAggregate(const std::string & name)
+{
+    return name == "count" || name == "sum" || name == "avg" || name == "min" || name == "max" || name == "array_agg" || name == "mode";
+}
 
 } // end namespace sqlExpressions

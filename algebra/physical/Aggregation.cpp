@@ -3,7 +3,11 @@
 
 #include "codegen/LLVMCompat.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <stdexcept>
+#include <unordered_map>
 
 #include "codegen/PhiNode.hpp"
 #include "foundations/Hashtable.hpp"
@@ -13,6 +17,7 @@
 #include "algebra/physical/Select.hpp"
 #include "algebra/physical/TableScan.hpp"
 #include "runtime/Array.hpp"
+#include "runtime/SqlValues.hpp"
 #include "sql/SqlTuple.hpp"
 #include "sql/SqlValues.hpp"
 
@@ -27,6 +32,24 @@ struct Aggregation::ArrayList {
     std::string fixed;
     std::vector<std::string> strings;
     std::vector<bool> nulls;
+};
+
+/// The distinct values of an aggregate (as stored, a string by its characters), each with how often it occurs
+struct Aggregation::ValueCounts {
+    std::unordered_map<std::string, uint64_t> counts;
+    bool null = false; // also NULL
+
+    /// \returns The values in their order
+    std::vector<const std::pair<const std::string, uint64_t> *> sorted(Sql::SqlType type) const
+    {
+        std::vector<const std::pair<const std::string, uint64_t> *> out;
+        for (auto & entry : counts) out.push_back(&entry);
+        std::sort(out.begin(), out.end(), [&](auto * a, auto * b) {
+            if (isStringElement(type)) return a->first < b->first;
+            return Native::Sql::compareValues(*Native::Sql::Value::load(a->first.data(), type), *Native::Sql::Value::load(b->first.data(), type)) < 0;
+        });
+        return out;
+    }
 };
 
 Aggregation::State::~State() = default;
@@ -70,6 +93,123 @@ static void aggregation_list_add(void * state, uint32_t aggregate, void ** slot,
     } else {
         const size_t size = elementSize(type);
         list->fixed.append(null ? std::string(size, '\0') : std::string(static_cast<const char *>(value), size));
+    }
+}
+
+/// Counts a value of mode or DISTINCT (\p slot: its ValueCounts, nullptr before the first)
+static void aggregation_value_add(void * state, uint32_t aggregate, void ** slot, const void * value, bool null)
+{
+    auto * s = static_cast<Aggregation::State *>(state);
+    auto * values = static_cast<Aggregation::ValueCounts *>(*slot);
+    if (values == nullptr) {
+        auto owned = std::make_unique<Aggregation::ValueCounts>();
+        values = owned.get();
+        std::lock_guard<std::mutex> lock(s->arraysLatch); // the workers of a parallel scan
+        s->values.push_back(std::move(owned));
+        *slot = values;
+    }
+    if (null) {
+        values->null = true;
+        return;
+    }
+    const Sql::SqlType type = s->elementTypes[aggregate];
+    if (isStringElement(type)) {
+        ++values->counts[std::string(storedString(static_cast<const uint8_t *>(value), type))];
+        return;
+    }
+    std::string bytes(static_cast<const char *>(value), elementSize(type));
+    if (type.typeID == Sql::SqlType::TypeID::DoubleID) {
+        // 0 and -0 are equal, as are all NaN
+        double x;
+        std::memcpy(&x, bytes.data(), sizeof(x));
+        if (x == 0) x = 0;
+        else if (std::isnan(x)) x = std::numeric_limits<double>::quiet_NaN();
+        std::memcpy(&bytes[0], &x, sizeof(x));
+    }
+    ++values->counts[bytes];
+}
+
+/// Adds the counts of a worker (\p src) to those at \p slot
+static void aggregation_values_merge(void * state, void ** slot, void * src)
+{
+    if (src == nullptr) return;
+    auto * values = static_cast<Aggregation::ValueCounts *>(*slot);
+    if (values == nullptr) {
+        *slot = src;
+        return;
+    }
+    auto & other = *static_cast<Aggregation::ValueCounts *>(src);
+    for (auto & [value, count] : other.counts) values->counts[value] += count;
+    values->null = values->null || other.null;
+}
+
+/// Writes the state of the aggregate over the counted values into \p result: the sum of the distinct ones, their list for array_agg, or the most frequent one; \returns the count that belongs to it
+static uint64_t aggregation_values_result(void * state, uint32_t aggregate, uint32_t function, bool descending, void * pointer, void * result)
+{
+    using Function = Logical::Aggregation::Function;
+    using ID = Sql::SqlType::TypeID;
+    auto * s = static_cast<Aggregation::State *>(state);
+    const Sql::SqlType type = s->elementTypes[aggregate];
+    static const Aggregation::ValueCounts none;
+    const auto & values = pointer == nullptr ? none : *static_cast<Aggregation::ValueCounts *>(pointer);
+    switch (static_cast<Function>(function)) {
+        case Function::Mode: {
+            const std::pair<const std::string, uint64_t> * best = nullptr;
+            for (auto * entry : values.sorted(type)) {
+                if (best == nullptr || entry->second > best->second || (descending && entry->second == best->second)) best = entry;
+            }
+            if (best == nullptr) return 0;
+            if (isStringElement(type)) Sql::storeTextGen(static_cast<char *>(result), reinterpret_cast<const uint8_t *>(best->first.data()), best->first.size());
+            else std::memcpy(result, best->first.data(), best->first.size());
+            return best->second;
+        }
+        case Function::Sum:
+        case Function::Avg:
+            if (type.typeID == ID::DoubleID) {
+                double sum = 0;
+                for (auto * entry : values.sorted(type)) { // in one order: the sum does not depend on the hash table
+                    double x;
+                    std::memcpy(&x, entry->first.data(), sizeof(x));
+                    sum += x;
+                }
+                std::memcpy(result, &sum, sizeof(sum));
+            } else {
+                __int128 sum = 0;
+                for (auto & entry : values.counts) {
+                    int64_t x = 0;
+                    if (type.typeID == ID::IntegerID) {
+                        int32_t integer;
+                        std::memcpy(&integer, entry.first.data(), sizeof(integer));
+                        x = integer;
+                    } else {
+                        std::memcpy(&x, entry.first.data(), sizeof(x));
+                    }
+                    sum += x;
+                }
+                std::memcpy(result, &sum, sizeof(sum));
+            }
+            return values.counts.size();
+        case Function::ArrayAgg: {
+            // in their order, NULL last
+            auto list = std::make_unique<Aggregation::ArrayList>();
+            for (auto * entry : values.sorted(type)) {
+                list->nulls.push_back(false);
+                if (isStringElement(type)) list->strings.push_back(entry->first);
+                else list->fixed += entry->first;
+            }
+            if (values.null) {
+                list->nulls.push_back(true);
+                if (isStringElement(type)) list->strings.emplace_back();
+                else list->fixed.append(elementSize(type), '\0');
+            }
+            const uint64_t count = list->nulls.size();
+            void * out = count > 0 ? list.get() : nullptr;
+            std::memcpy(result, &out, sizeof(out));
+            s->lists.push_back(std::move(list));
+            return count;
+        }
+        default:
+            return values.counts.size();
     }
 }
 
@@ -188,6 +328,7 @@ static void aggregation_reset(void * state)
 {
     static_cast<Aggregation::State *>(state)->arrays.clear();
     static_cast<Aggregation::State *>(state)->lists.clear();
+    static_cast<Aggregation::State *>(state)->values.clear();
 }
 
 /// \returns The next node of the bucket with the hash, or nullptr
@@ -225,7 +366,7 @@ Aggregation::Aggregation(const logical_operator_t & logicalOperator, std::unique
         Sql::SqlType input = aggregate.input != nullptr ? Sql::toNotNullableTy(aggregate.input->sqlType) : Sql::getIntegerTy();
         _inputTypes.push_back(input);
         llvm::Type * state = i64;
-        if (aggregate.function == Function::ArrayAgg) {
+        if (countsValues(_inputTypes.size() - 1) || aggregate.function == Function::ArrayAgg) {
             state = llvm::PointerType::getUnqual(context);
         } else if (aggregate.function == Function::Sum || aggregate.function == Function::Avg) {
             if (input.typeID == Sql::SqlType::TypeID::ArrayID) state = llvm::PointerType::getUnqual(context);
@@ -486,9 +627,9 @@ void Aggregation::merge(cg_voidptr_t dst, cg_voidptr_t src)
         llvm::Value * before = _codeGen->CreateLoad(i64, dstCount);
         llvm::Value * added = _codeGen->CreateLoad(i64, srcCount);
         const Sql::SqlType type = _inputTypes[a];
-        if (aggregate.function == Function::ArrayAgg) {
+        if (countsValues(a) || aggregate.function == Function::ArrayAgg) {
             llvm::FunctionType * mergeTy = llvm::FunctionType::get(_codeGen->getVoidTy(), {cg_voidptr_t::getType(), cg_voidptr_t::getType(), cg_voidptr_t::getType()}, false);
-            _codeGen.CreateCall(&aggregation_list_merge, mergeTy, {statePointer(), dstState, _codeGen->CreateLoad(cg_voidptr_t::getType(), srcState)});
+            _codeGen.CreateCall(countsValues(a) ? &aggregation_values_merge : &aggregation_list_merge, mergeTy, {statePointer(), dstState, _codeGen->CreateLoad(cg_voidptr_t::getType(), srcState)});
         } else if (aggregate.function == Function::Sum || aggregate.function == Function::Avg) {
             if (type.typeID == Sql::SqlType::TypeID::ArrayID) {
                 llvm::FunctionType * mergeTy = llvm::FunctionType::get(_codeGen->getVoidTy(),
@@ -525,6 +666,31 @@ void Aggregation::merge(cg_voidptr_t dst, cg_voidptr_t src)
     }
 }
 
+bool Aggregation::countsValues(size_t aggregate) const
+{
+    const auto & a = logical()._aggregates[aggregate];
+    return a.function == Function::Mode || a.distinct;
+}
+
+template<typename F>
+void Aggregation::addToRuntime(F * function, size_t aggregate, const Sql::Value & input, llvm::Value * slot)
+{
+    const Sql::Value & value = Sql::isNullable(input) ? static_cast<const Sql::NullableValue &>(input).getValue() : input;
+    llvm::Value * null = _codeGen->getInt1(false);
+    if (Sql::isNullable(input)) { cg_bool_t isNull = static_cast<const Sql::NullableValue &>(input).isNull(); null = isNull; }
+    llvm::Value * stored;
+    if (_inputTypes[aggregate].typeID == Sql::SqlType::TypeID::ArrayID) {
+        stored = static_cast<const Sql::Array &>(value).spill();
+    } else {
+        stored = Sql::genEntryAlloca(Sql::toLLVMTy(_inputTypes[aggregate]));
+        value.store(stored);
+    }
+    llvm::FunctionType * addTy = llvm::FunctionType::get(_codeGen->getVoidTy(),
+            {cg_voidptr_t::getType(), _codeGen->getInt32Ty(), cg_voidptr_t::getType(), cg_voidptr_t::getType(), _codeGen->getInt1Ty()}, false);
+    _codeGen.CreateCall(function, addTy, {statePointer(), _codeGen->getInt32(static_cast<uint32_t>(aggregate)), slot,
+            _codeGen->CreatePointerCast(stored, cg_voidptr_t::getType()), null});
+}
+
 void Aggregation::update(cg_voidptr_t group, const iu_value_mapping_t & values)
 {
     auto & context = _codeGen.getLLVMContext();
@@ -544,23 +710,14 @@ void Aggregation::update(cg_voidptr_t group, const iu_value_mapping_t & values)
             increment();
             continue;
         }
+        if (countsValues(a)) {
+            addToRuntime(&aggregation_value_add, a, *values.at(aggregate.input), statePtr);
+            increment();
+            continue;
+        }
         if (aggregate.function == Function::ArrayAgg) {
             // NULLs too, as NULL elements
-            const Sql::Value & input = *values.at(aggregate.input);
-            const Sql::Value & value = Sql::isNullable(input) ? static_cast<const Sql::NullableValue &>(input).getValue() : input;
-            llvm::Value * null = _codeGen->getInt1(false);
-            if (Sql::isNullable(input)) { cg_bool_t isNull = static_cast<const Sql::NullableValue &>(input).isNull(); null = isNull; }
-            llvm::Value * stored;
-            if (_inputTypes[a].typeID == Sql::SqlType::TypeID::ArrayID) {
-                stored = static_cast<const Sql::Array &>(value).spill();
-            } else {
-                stored = Sql::genEntryAlloca(Sql::toLLVMTy(_inputTypes[a]));
-                value.store(stored);
-            }
-            llvm::FunctionType * addTy = llvm::FunctionType::get(_codeGen->getVoidTy(),
-                    {cg_voidptr_t::getType(), _codeGen->getInt32Ty(), cg_voidptr_t::getType(), cg_voidptr_t::getType(), _codeGen->getInt1Ty()}, false);
-            _codeGen.CreateCall(&aggregation_list_add, addTy, {statePointer(), _codeGen->getInt32(static_cast<uint32_t>(a)), statePtr,
-                    _codeGen->CreatePointerCast(stored, cg_voidptr_t::getType()), null});
+            addToRuntime(&aggregation_list_add, a, *values.at(aggregate.input), statePtr);
             increment();
             continue;
         }
@@ -614,6 +771,7 @@ void Aggregation::update(cg_voidptr_t group, const iu_value_mapping_t & values)
                 break;
             }
             case Function::CountAll:
+            default:
                 break;
         }
         increment();
@@ -643,8 +801,22 @@ void Aggregation::emitGroup(cg_voidptr_t group)
         llvm::Value * statePtr = _codeGen->CreateStructGEP(entryTy, entry, 1);
         const bool average = aggregate.function == Function::Avg;
         Sql::value_op_t value;
+        if (countsValues(a)) {
+            // the state of the aggregate over the counted values, in place of them
+            llvm::Type * stateTy = aggregate.function == Function::Mode ? Sql::toLLVMTy(plain) : aggregate.function == Function::ArrayAgg ? cg_voidptr_t::getType() :
+                                   input.typeID == Sql::SqlType::TypeID::DoubleID ? _codeGen->getDoubleTy() : llvm::cast<llvm::Type>(llvm::Type::getInt128Ty(context));
+            llvm::Value * slot = Sql::genEntryAlloca(stateTy);
+            llvm::FunctionType * valuesTy = llvm::FunctionType::get(i64, {cg_voidptr_t::getType(), _codeGen->getInt32Ty(), _codeGen->getInt32Ty(), _codeGen->getInt1Ty(),
+                    cg_voidptr_t::getType(), cg_voidptr_t::getType()}, false);
+            count = _codeGen.CreateCall(&aggregation_values_result, valuesTy, {statePointer(), _codeGen->getInt32(static_cast<uint32_t>(a)),
+                    _codeGen->getInt32(static_cast<uint32_t>(aggregate.function)), _codeGen->getInt1(aggregate.descending),
+                    _codeGen->CreateLoad(cg_voidptr_t::getType(), statePtr), slot});
+            statePtr = slot;
+        }
         if (aggregate.function == Function::CountAll || aggregate.function == Function::Count) {
             value = Sql::Value::fromRawValues({count}, plain);
+        } else if (aggregate.function == Function::Mode) {
+            value = Sql::Value::load(statePtr, plain);
         } else if (aggregate.function == Function::ArrayAgg) {
             llvm::Value * slot = Sql::genEntryAlloca(Sql::toLLVMTy(plain));
             llvm::FunctionType * resultTy = llvm::FunctionType::get(_codeGen->getVoidTy(),

@@ -18,8 +18,8 @@ struct Node {
         Subscript,  // children[0], then per dimension an index or a Slice
         Slice,      // lower:upper; children: the bounds, each maybe an Omitted
         Omitted,    // an omitted bound of a slice
-        Function,   // name (lower case) of a call with the children as arguments; count(*): no children, value "*"
-        Operator,   // name: + - * / || @> <@ && = <> < <= > >= and or not neg ("is null", "is not null")
+        Function,   // name (lower case) of a call with the children as arguments; count(*): no children, value "*"; mode() WITHIN GROUP (ORDER BY child): value "desc" if descending
+        Operator,   // name: + - * / % ^ || @> <@ && << >> & | # = <> < <= > >= and or not neg ("is null", "is not null")
         Any,        // name: the comparison, value: "any" or "all"; children: the element and the array
         Row,        // ( a , b ): a row value
         Between,    // children: the value, the lower and the upper bound
@@ -28,12 +28,14 @@ struct Node {
         Window,     // name (lower case) of a window function with the children as arguments (count(*): value "*"), over window
         Lambda,     // lambda(x, y)(body): children: the parameters (Columns), then the body; value: its type of a cast ("lambda(float8 -> float8)"), or empty
         Apply,      // a Lambda called: children: the Lambda, then the arguments
+        Case,       // CASE WHEN condition THEN value ... [ELSE value] END: children: condition and value of each WHEN, then the value of ELSE, if any
         Placeholder, // _: an argument a call of a lambda leaves open
     } kind = Kind::Literal;
     std::string name;     // of a column, function or operator
     std::string table;    // the binding of a column; of a Function, its name as spelled if it may call a column or a parameter (t.f, or with capitals)
     std::string value;    // the text of a literal
     bool quoted = false;  // a string literal ('5' is a string, 5 a number)
+    bool distinct = false; // of a Function: an aggregate of its DISTINCT values
     std::vector<Node> children;
     std::shared_ptr<Window> window; // of a Window
 };
@@ -57,5 +59,15 @@ std::string toSql(const Node & n);
 /// The relation of a SELECT without FROM: a temporary table of one row (TemporaryTables), under a name
 /// that no statement can spell
 inline const std::string oneRowTable("\x01one");
+
+/// The table of the numbers 1 to \p rows in its column rowNumber, which the rows of LATERAL ( VALUES ... ) join (as oneRowTable)
+inline std::string rowsTable(size_t rows) { return "\x01rows" + std::to_string(rows); }
+inline const std::string rowNumber("\x01row");
+
+/// \returns Whether the table is one of those above
+inline bool isInternalTable(const std::string & name) { return !name.empty() && name[0] == '\x01'; }
+
+/// \returns Whether the function (lower case) is an aggregate
+bool isAggregate(const std::string & name);
 
 } // end namespace sqlExpressions

@@ -83,6 +83,13 @@ namespace semanticalAnalysis {
         void constructAggregation(SelectStatement *stmt);
         /// A LEFT JOIN of two relations (RIGHT JOIN with them swapped), WHERE above it
         void constructOuterJoin(SelectStatement *stmt);
+        /// Conditions of WHERE and of joins as joined predicates, above the joins
+        void conditionsAbove(const std::vector<std::pair<Column,std::string>> & selections, const std::vector<Predicate> & predicates,
+                             const std::vector<std::pair<Column,Column>> & joins);
+        /// The columns of a LATERAL ( VALUES ... ) over the joined tree, whose tuples are joined with its row numbers
+        void constructLateral(const Relation & relation);
+        /// The result of the attributes, without duplicates if DISTINCT
+        void constructResult(SelectStatement *stmt, std::vector<iu_p_t> projected);
         /// Window functions of the expressions over the tree: a Map of their inputs, a Window per partitioning and ordering, and columns of the results in place of the calls
         std::function<iu_p_t(const std::string &, const std::string &)> constructWindows(std::vector<sqlExpressions::Node> & expressions,
                 std::function<iu_p_t(const std::string &, const std::string &)> resolve);
@@ -200,6 +207,15 @@ namespace semanticalAnalysis {
 
         Expressions::exp_op_t constant(const sqlExpressions::Node & n, Sql::SqlType type);
         Expressions::exp_op_t coerce(Expressions::exp_op_t e, Sql::SqlType target, const std::string & what);
+        /// The expressions in their common type (nullable), which constants and NULL take, as those of COALESCE, CASE, GREATEST and LEAST
+        std::vector<Expressions::exp_op_t> unified(const std::vector<const sqlExpressions::Node *> & nodes, const std::string & what, Sql::SqlType & common);
+        Expressions::exp_op_t caseExpression(const sqlExpressions::Node & n);
+        /// a condition, of a boolean or NULL
+        Expressions::exp_op_t booleanArgument(const sqlExpressions::Node & n, const std::string & what);
+        /// << >> & | # and % of integers; % also of numerics
+        Expressions::exp_op_t integerOperation(const sqlExpressions::Node & n);
+        /// floor, ceil, round, trunc, sign and power of numbers; nullptr for other functions
+        Expressions::exp_op_t numberFunction(const sqlExpressions::Node & n);
         Expressions::exp_op_t anyText(const sqlExpressions::Node & n);
         std::pair<Expressions::exp_op_t, Expressions::exp_op_t> typedPair(const sqlExpressions::Node & l, const sqlExpressions::Node & r, const std::string & what);
         Expressions::exp_op_t arrayConstructor(const sqlExpressions::Node & n, const Sql::SqlType * expected);

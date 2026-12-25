@@ -106,7 +106,7 @@ namespace QueryCompiler {
                     continue;
                 }
                 // the temporary tables of the statement (WITH, SELECT without FROM) are read in master
-                if (relation.name == sqlExpressions::oneRowTable || TemporaryTables::find(db, relation.name) != nullptr) continue;
+                if (sqlExpressions::isInternalTable(relation.name) || TemporaryTables::find(db, relation.name) != nullptr) continue;
                 if (relation.versionScope.empty() || relation.versionScope == "set" || relation.versionScope == "diff") {
                     redirect(relation.version);
                     for (auto & version : relation.versionSet) redirect(version);
@@ -622,6 +622,13 @@ namespace QueryCompiler {
         return i < sizeof(names) / sizeof(names[0]) ? names[i] : "array_function";
     }
 
+    /// \returns The name of a Native::Sql::Arrays::MapOp
+    const char * mapName(int op) {
+        static const char * names[] = {"abs", "sig", "relu", "relup", "tanh", "exp", "ln", "log", "sqrt", "sin", "cos",
+                                       "floor", "ceil", "round", "trunc", "sign"};
+        return names[op];
+    }
+
     /// \returns The expression in SQL
     std::string expression(const LE::Expression & e) {
         auto binary = [](const LE::BinaryOperator & b, const char * op) {
@@ -642,6 +649,7 @@ namespace QueryCompiler {
         if (auto * c = dynamic_cast<const LE::Cast *>(&e)) return expression(c->getChild()) + "::" + Sql::getName(Sql::toNotNullableTy(c->_destType));
         if (auto * i = dynamic_cast<const LE::Identifier *>(&e)) return iuName(i->_iu);
         if (auto * c = dynamic_cast<const LE::Constant *>(&e)) {
+            if (c->_value == Native::Sql::nullLiteral) return "NULL";
             const auto id = c->_type.typeID;
             const bool quoted = id == Sql::SqlType::TypeID::TextID || id == Sql::SqlType::TypeID::VarcharID || id == Sql::SqlType::TypeID::CharID ||
                                 id == Sql::SqlType::TypeID::DateID || id == Sql::SqlType::TypeID::TimestampID || id == Sql::SqlType::TypeID::ArrayID;
@@ -649,6 +657,17 @@ namespace QueryCompiler {
         }
         if (dynamic_cast<const LE::NullConstant *>(&e)) return "NULL";
         if (dynamic_cast<const LE::Random *>(&e)) return "random()";
+        if (auto * c = dynamic_cast<const LE::Case *>(&e)) {
+            std::string out = "CASE";
+            for (size_t i = 0; i < c->_conditions.size(); ++i) out += " WHEN " + expression(*c->_conditions[i]) + " THEN " + expression(*c->_values[i]);
+            return out + " ELSE " + expression(*c->_values.back()) + " END";
+        }
+        if (auto * x = dynamic_cast<const LE::Extreme *>(&e)) {
+            std::string out = x->_greatest ? "greatest(" : "least(";
+            for (size_t i = 0; i < x->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*x->_arguments[i]);
+            return out + ")";
+        }
+        if (auto * o = dynamic_cast<const LE::IntegerOperation *>(&e)) return binary(*o, o->symbol());
         if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) {
             std::string out = "coalesce(";
             for (size_t i = 0; i < c->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*c->_arguments[i]);
@@ -661,6 +680,9 @@ namespace QueryCompiler {
         }
         if (auto * l = dynamic_cast<const LE::Let *>(&e)) return expression(*l->_body);
         if (auto * f = dynamic_cast<const LE::ArrayFunction *>(&e)) {
+            if (f->_function == Native::Sql::Arrays::Function::Map) {
+                return std::string(mapName(std::stoi(dynamic_cast<const LE::Constant &>(*f->_arguments.at(1))._value))) + "(" + expression(*f->_arguments[0]) + ")";
+            }
             std::string out = arrayFunctionName(f->_function) + "(";
             for (size_t i = 0; i < f->_arguments.size(); ++i) out += (i ? ", " : "") + expression(*f->_arguments[i]);
             return out + ")";
@@ -725,6 +747,17 @@ namespace QueryCompiler {
             for (size_t i = 0; i < count; ++i) out += (i ? ", " : "") + sqlExpression(*arguments[i]);
             return out + ")";
         };
+        if (auto * c = dynamic_cast<const LE::Case *>(&e)) {
+            std::string out = "CASE";
+            for (size_t i = 0; i < c->_conditions.size(); ++i) out += " WHEN " + sqlExpression(*c->_conditions[i]) + " THEN " + sqlExpression(*c->_values[i]);
+            return out + " ELSE " + sqlExpression(*c->_values.back()) + " END";
+        }
+        if (auto * x = dynamic_cast<const LE::Extreme *>(&e)) {
+            std::string out = x->_greatest ? "greatest(" : "least(";
+            for (size_t i = 0; i < x->_arguments.size(); ++i) out += (i ? ", " : "") + sqlExpression(*x->_arguments[i]);
+            return out + ")";
+        }
+        if (auto * o = dynamic_cast<const LE::IntegerOperation *>(&e)) return binary(*o, o->symbol());
         if (auto * c = dynamic_cast<const LE::Coalesce *>(&e)) return call("coalesce", c->_arguments, c->_arguments.size());
         if (auto * c = dynamic_cast<const LE::LambdaCall *>(&e)) {
             std::string out = sqlExpression(*c->_lambda) + "(";
@@ -791,10 +824,7 @@ namespace QueryCompiler {
             case F::MatrixProduct: return infix("**");
             case F::Kronecker: return all("kroneckerproduct");
             case F::Transpose: return all("transpose");
-            case F::Map: {
-                static const char * maps[] = {"abs", "sig", "relu", "relup", "tanh", "exp", "ln", "log", "sqrt", "sin", "cos"};
-                return call(maps[code(1)], a, 1);
-            }
+            case F::Map: return call(mapName(code(1)), a, 1);
             case F::Softmax: return all("softmax");
             case F::SoftmaxCce: return all("softmaxcce");
             case F::SoftmaxCceP: return all("softmaxccep");
@@ -974,9 +1004,10 @@ namespace QueryCompiler {
             type(aggregation._keys.empty() ? "Aggregate" : "HashAggregate");
             std::vector<std::string> keys, aggregates;
             for (auto & key : aggregation._keys) keys.push_back(iuName(key.input));
-            static const char * functions[] = {"count", "count", "sum", "avg", "min", "max", "array_agg"};
+            static const char * functions[] = {"count", "count", "sum", "avg", "min", "max", "array_agg", "mode"};
             for (auto & a : aggregation._aggregates) {
-                aggregates.push_back(std::string(functions[static_cast<int>(a.function)]) + "(" + (a.input ? iuName(a.input) : "*") + ")");
+                aggregates.push_back(std::string(functions[static_cast<int>(a.function)]) + "(" + (a.distinct ? "DISTINCT " : "") + (a.input ? iuName(a.input) : "*") +
+                                     (a.descending ? " DESC" : "") + ")");
             }
             if (v) {
                 for (size_t a = 0; a < aggregates.size(); ++a) aggregates[a] += " AS " + iuName(aggregation._aggregates[a].output);
@@ -1543,28 +1574,33 @@ namespace QueryCompiler {
         }
     }
 
-    /// \returns Whether the statement reads the row of a SELECT without FROM
-    static bool readsOneRow(const semanticalAnalysis::SelectStatement & select) {
-        return std::any_of(select.relations.begin(), select.relations.end(), [](const semanticalAnalysis::Relation & r) {
-            return r.name == sqlExpressions::oneRowTable || (r.subquery && readsOneRow(*r.subquery));
-        });
+    /// Adds the tables of sqlExpressions (that of a SELECT without FROM, and the row numbers of LATERAL ( VALUES ... )) that the query reads, with their rows
+    static void internalTables(const semanticalAnalysis::SelectStatement & select, std::map<std::string, size_t> & tables) {
+        for (auto & relation : select.relations) {
+            if (relation.subquery) internalTables(*relation.subquery, tables);
+            else if (sqlExpressions::isInternalTable(relation.name)) tables[relation.name] = std::max<size_t>(relation.lateralRows.size(), 1);
+        }
     }
 
-    static bool readsOneRow(const semanticalAnalysis::SQLParserResult & statement) {
-        return statement.opType == semanticalAnalysis::SQLParserResult::OpType::Select && readsOneRow(*statement.selectStmt);
-    }
-
-    /// Provides the row of a SELECT without FROM, a temporary table, once per statement
-    static void provideOneRowTable(Database & db, TemporaryTables & temporaries, const semanticalAnalysis::SQLParserResult & statement) {
-        if (!readsOneRow(statement) || TemporaryTables::find(db, sqlExpressions::oneRowTable) != nullptr) return;
-        Table & table = temporaries.create({{sqlExpressions::oneRowTable, Sql::getIntegerTy(false)}});
-        QueryContext context(db);
-        context.executionContext.branchId = master_branch_id;
-        std::vector<Native::Sql::value_op_t> values;
-        values.push_back(Native::Sql::Integer::castString("0"));
-        Native::Sql::SqlTuple tuple(std::move(values));
-        insert_tuple(tuple, table, context);
-        temporaries.bind(sqlExpressions::oneRowTable, &table);
+    /// Provides the tables of sqlExpressions that the statement reads, temporary ones, once per statement
+    static void provideInternalTables(Database & db, TemporaryTables & temporaries, const semanticalAnalysis::SQLParserResult & statement) {
+        if (statement.opType != semanticalAnalysis::SQLParserResult::OpType::Select) return;
+        std::map<std::string, size_t> tables;
+        internalTables(*statement.selectStmt, tables);
+        for (auto & [name, rows] : tables) {
+            if (TemporaryTables::find(db, name) != nullptr) continue;
+            const bool oneRow = name == sqlExpressions::oneRowTable;
+            Table & table = temporaries.create({{oneRow ? name : sqlExpressions::rowNumber, Sql::getIntegerTy(false)}});
+            QueryContext context(db);
+            context.executionContext.branchId = master_branch_id;
+            for (size_t row = 1; row <= rows; ++row) {
+                std::vector<Native::Sql::value_op_t> values;
+                values.push_back(Native::Sql::Integer::castString(oneRow ? "0" : std::to_string(row)));
+                Native::Sql::SqlTuple tuple(std::move(values));
+                insert_tuple(tuple, table, context);
+            }
+            temporaries.bind(name, &table);
+        }
     }
 
     namespace with {
@@ -1649,6 +1685,8 @@ namespace QueryCompiler {
                 lexeme.kind = Lexeme::Semicolon;
             }
             i = lexeme.end;
+            // the words of WITHIN GROUP are no clause of a query
+            if (lexeme.kind == Lexeme::Word && lexeme.word == "group" && !lexemes.empty() && lexemes.back().kind == Lexeme::Word && lexemes.back().word == "within") lexeme.word = "within group";
             lexemes.push_back(std::move(lexeme));
         }
         return lexemes;
@@ -1782,6 +1820,16 @@ namespace QueryCompiler {
         return sql.substr(lexemes[i].begin, lexemes[i].end - lexemes[i].begin); // as written, like the names of tables
     }
 
+    /// \returns The names between the parentheses at \p open and \p close, those in double quotes without them
+    static std::vector<std::string> namesIn(const std::string & sql, const std::vector<Lexeme> & lexemes, size_t open, size_t close) {
+        std::vector<std::string> names;
+        for (size_t i = open + 1; i < close; i += 2) {
+            names.push_back(nameAt(sql, lexemes, i, "a column"));
+            if (i + 1 < close && lexemes[i + 1].kind != Lexeme::Comma) throw syntaxError("Expected ',' between the columns");
+        }
+        return names;
+    }
+
     /// \returns Whether execute() runs the statement here: WITH, queries combined by UNION, INTERSECT or
     /// EXCEPT, or VALUES
     static bool parseSetStatement(const std::string & sql, WithStatement & statement) {
@@ -1828,10 +1876,7 @@ namespace QueryCompiler {
             cte.name = nameAt(sql, lexemes, i++, "a common table expression");
             if (i < n && lexemes[i].kind == Lexeme::Open) {
                 size_t close = matching(lexemes, i, n);
-                for (size_t c = i + 1; c < close; c += 2) {
-                    cte.columns.push_back(nameAt(sql, lexemes, c, "a column"));
-                    if (c + 1 < close && lexemes[c + 1].kind != Lexeme::Comma) throw syntaxError("Expected ',' between the columns");
-                }
+                cte.columns = namesIn(sql, lexemes, i, close);
                 if (cte.columns.empty()) throw syntaxError("Expected the columns of '" + cte.name + "'");
                 i = close + 1;
             }
@@ -1999,7 +2044,7 @@ namespace QueryCompiler {
         auto & parserResult = queryContext.analyzingContext.parserResult;
         std::optional<ModuleGen> moduleGen;
         moduleGen.emplace("QueryModule");
-        provideOneRowTable(db, temporaries, parserResult);
+        provideInternalTables(db, temporaries, parserResult);
         auto analyser = semanticalAnalysis::SemanticAnalyser::getSemanticAnalyser(queryContext.analyzingContext);
         {
             timing::Phase phase(timing::current.analysis);
@@ -2249,7 +2294,8 @@ namespace QueryCompiler {
             }
             const bool item = depth == 0 && from && i > 0 && (with::isWord(lexemes, i - 1, "from") || with::isWord(lexemes, i - 1, "join") ||
                                                               lexemes[i - 1].kind == Lexeme::Comma || with::isWord(lexemes, i - 1, "lateral"));
-            if (!item || !(with::isWord(lexemes, i + 1, "select") || with::isWord(lexemes, i + 1, "with") || with::isWord(lexemes, i + 1, "values"))) {
+            const bool lateralValues = item && with::isWord(lexemes, i - 1, "lateral") && with::isWord(lexemes, i + 1, "values"); // of the parser
+            if (!item || lateralValues || !(with::isWord(lexemes, i + 1, "select") || with::isWord(lexemes, i + 1, "with") || with::isWord(lexemes, i + 1, "values"))) {
                 ++depth;
                 continue;
             }
@@ -2271,7 +2317,7 @@ namespace QueryCompiler {
                 ++k;
                 if (k < n && lexemes[k].kind == Lexeme::Open) {
                     const size_t end = with::matching(lexemes, k, n);
-                    subquery.columns = with::splitItems(sql, lexemes, k + 1, end);
+                    subquery.columns = with::namesIn(sql, lexemes, k, end);
                     k = end + 1;
                 }
             } else if (as) {
@@ -2353,7 +2399,7 @@ namespace QueryCompiler {
                 continue;
             }
             if (!name.empty() && relation.name == name) ++references;
-            if (relation.name == sqlExpressions::oneRowTable || TemporaryTables::find(db, relation.name) == nullptr) continue;
+            if (sqlExpressions::isInternalTable(relation.name) || TemporaryTables::find(db, relation.name) == nullptr) continue;
             if (!relation.versionScope.empty() || relation.version != defaultBranch) return SIZE_MAX;
             relation.version = "master";
         }
@@ -2408,7 +2454,7 @@ namespace QueryCompiler {
         const size_t references = prepareRelations(*parserResult.selectStmt, db, defaultBranch, once);
         if (references == SIZE_MAX || references > 1) return nullptr;
         if (transaction != nullptr) confine(parserResult, *transaction, db);
-        provideOneRowTable(db, temporaries, parserResult);
+        provideInternalTables(db, temporaries, parserResult);
         auto analyser = semanticalAnalysis::SemanticAnalyser::getSemanticAnalyser(context->analyzingContext);
         {
             timing::Phase phase(timing::current.analysis);
@@ -2566,7 +2612,7 @@ namespace QueryCompiler {
             for (auto & relation : parsed.selectStmt->relations) {
                 if (relation.name.compare(0, derived::prefix.size(), derived::prefix) == 0) continue;
                 term.relations.insert(relation.name);
-                if (relation.name != sqlExpressions::oneRowTable) relations.selectStmt->relations.push_back(relation);
+                if (!sqlExpressions::isInternalTable(relation.name)) relations.selectStmt->relations.push_back(relation);
             }
             for (auto & subquery : subqueries) collectQuery(subquery.text, term);
         };
@@ -2812,9 +2858,10 @@ namespace QueryCompiler {
         }
         StatementLatches latches(db, queryContext.analyzingContext.parserResult, transaction);
         std::optional<TemporaryTables> temporaries; // under the latches: no branch is created meanwhile
-        if (readsOneRow(queryContext.analyzingContext.parserResult)) {
+        if (std::map<std::string, size_t> internal; queryContext.analyzingContext.parserResult.opType == semanticalAnalysis::SQLParserResult::OpType::Select &&
+            (internalTables(*queryContext.analyzingContext.parserResult.selectStmt, internal), !internal.empty())) {
             temporaries.emplace(db);
-            provideOneRowTable(db, *temporaries, queryContext.analyzingContext.parserResult);
+            provideInternalTables(db, *temporaries, queryContext.analyzingContext.parserResult);
         }
 
         auto & parserResult = queryContext.analyzingContext.parserResult;
@@ -2973,14 +3020,14 @@ namespace QueryCompiler {
             }
             for (size_t i = lastSelect + 1; i < listEnd; ++i) {
                 if (lexemes[i].kind == Lexeme::Other && sql[lexemes[i].begin] == '*' &&
-                    (i == lastSelect + 1 || lexemes[i - 1].kind == Lexeme::Comma)) star = true;
+                    (i == lastSelect + 1 || lexemes[i - 1].kind == Lexeme::Comma || (i == lastSelect + 2 && with::isWord(lexemes, i - 1, "distinct")))) star = true;
             }
             depth = 0;
             for (size_t i = lastSelect + 1; i < listEnd; ++i) {
                 if (lexemes[i].kind == Lexeme::Open) ++depth;
                 else if (lexemes[i].kind == Lexeme::Close) --depth;
                 const bool itemEnd = depth == 0 && (i + 1 == listEnd || lexemes[i + 1].kind == Lexeme::Comma);
-                if (!itemEnd || i == lastSelect + 1) continue;
+                if (!itemEnd || i == lastSelect + 1 || with::isWord(lexemes, i, "end")) continue; // CASE ... END has no alias
                 const Lexeme & last = lexemes[i], & before = lexemes[i - 1];
                 if (last.kind != Lexeme::Word && last.kind != Lexeme::Quoted) continue;
                 // expr AS name, or expr name after a word, a parenthesis or a quoted name (not a.b)
@@ -2990,6 +3037,26 @@ namespace QueryCompiler {
                     aliases.insert(last.word);
                 }
             }
+        }
+
+        // SELECT DISTINCT: the keys are items of the select list, by their texts without qualifiers and aliases
+        const bool distinct = single && with::isWord(lexemes, lastSelect + 1, "distinct");
+        auto normalised = [](const std::string & text, bool item) {
+            auto words = with::lex(text);
+            const size_t m = words.size();
+            if (item && m > 2 && with::isWord(words, m - 2, "as")) words.resize(m - 2);
+            std::string out;
+            for (size_t i = 0; i < words.size(); ++i) {
+                const bool name = words[i].kind == Lexeme::Word || words[i].kind == Lexeme::Quoted;
+                if (name && i + 1 < words.size() && words[i + 1].kind == Lexeme::Other && text[words[i + 1].begin] == '.') { ++i; continue; }
+                out += name ? words[i].word : text.substr(words[i].begin, words[i].end - words[i].begin);
+                out += ' ';
+            }
+            return out;
+        };
+        std::vector<std::string> distinctItems;
+        if (distinct && !star && lastSelect + 2 < listEnd) {
+            for (auto & item : with::splitItems(sql, lexemes, lastSelect + 2, listEnd)) distinctItems.push_back(normalised(item, true));
         }
 
         std::string hiddenColumns;
@@ -3020,6 +3087,10 @@ namespace QueryCompiler {
                 key.name = keyLexemes[0].word; // a column of the result
             } else if (single && star) {
                 throw semanticalAnalysis::semantic_sql_error("ORDER BY of SELECT * takes the positions or names of the result's columns, not '" + expression + "'");
+            } else if (distinct) {
+                const auto found = std::find(distinctItems.begin(), distinctItems.end(), normalised(expression, false));
+                if (found == distinctItems.end()) throw semanticalAnalysis::semantic_sql_error("for SELECT DISTINCT, ORDER BY expressions must appear in select list");
+                key.position = found - distinctItems.begin() + 1;
             } else if (single) {
                 key.hidden = order.hidden++;
                 hiddenColumns += ", " + expression;
@@ -3107,6 +3178,7 @@ namespace QueryCompiler {
                 bool excluded = false, item = false;
                 if (i > 0) {
                     for (const char * w : {"in", "exists", "any", "all", "some", "as", "table", "union", "intersect", "except"}) excluded |= with::isWord(lexemes, i - 1, w);
+                    excluded |= with::isWord(lexemes, i - 1, "lateral") && with::isWord(lexemes, i + 1, "values"); // of the parser, over the relations before it
                     item = with::isWord(lexemes, i - 1, "from") || with::isWord(lexemes, i - 1, "join") || with::isWord(lexemes, i - 1, "lateral") ||
                            (lexemes[i - 1].kind == Lexeme::Comma && from.back()) || (lexemes[i - 1].kind == Lexeme::Open && wrapper.back());
                 }
@@ -3438,7 +3510,7 @@ namespace QueryCompiler {
                 }
                 if (!call.alias.empty() && k < n && lexemes[k].kind == Lexeme::Open) {
                     const size_t end = with::matching(lexemes, k, n);
-                    call.columns = with::splitItems(sql, lexemes, k + 1, end);
+                    call.columns = with::namesIn(sql, lexemes, k, end);
                     k = end + 1;
                 }
                 const size_t end = (k > close + 1) ? lexemes[k - 1].end : lexemes[close].end;
@@ -3888,7 +3960,7 @@ namespace QueryCompiler {
             throw semanticalAnalysis::semantic_sql_error("a common table expression has no versions");
         }
         if (transaction != nullptr) confine(parsed, *transaction, db);
-        provideOneRowTable(db, temporaries, parsed);
+        provideInternalTables(db, temporaries, parsed);
         const insertselect::Target target = insertselect::target(db, *insertStatement.insertStmt);
         for (ci_p_t ci : target.columns) context->analyzingContext.projectionTypes.push_back(ci->type);
         auto analyser = semanticalAnalysis::SemanticAnalyser::getSemanticAnalyser(context->analyzingContext);

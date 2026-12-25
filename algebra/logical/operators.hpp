@@ -457,7 +457,7 @@ protected:
 /// skip NULLs (array_agg keeps them); without keys one group, also of no tuples
 class Aggregation : public UnaryOperator {
 public:
-    enum class Function { CountAll, Count, Sum, Avg, Min, Max, ArrayAgg };
+    enum class Function { CountAll, Count, Sum, Avg, Min, Max, ArrayAgg, Mode };
 
     struct Key {
         iu_p_t input;
@@ -468,6 +468,8 @@ public:
         Function function;
         iu_p_t input;  // nullptr for count(*)
         iu_p_t output; // of the result type (see aggregateType())
+        bool distinct = false;   // of the distinct values
+        bool descending = false; // of values equally frequent, Mode takes the last in their order (else the first)
     };
 
     Aggregation(std::unique_ptr<Operator> input, std::vector<Key> keys, std::vector<Aggregate> aggregates) :

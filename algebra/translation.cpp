@@ -251,6 +251,44 @@ public:
         _translated.push(std::make_unique<Physical::Expressions::Coalesce>(exp.getType(), std::move(arguments)));
     }
 
+    void visit(Logical::Expressions::Case & exp)
+    {
+        auto translate = [this](std::vector<Logical::Expressions::exp_op_t> & expressions) {
+            std::vector<physical_expression_op_t> out;
+            for (auto & e : expressions) {
+                e->accept(*this);
+                out.push_back(std::move(_translated.top()));
+                _translated.pop();
+            }
+            return out;
+        };
+        auto conditions = translate(exp._conditions);
+        auto values = translate(exp._values);
+        _translated.push(std::make_unique<Physical::Expressions::Case>(exp.getType(), std::move(conditions), std::move(values)));
+    }
+
+    void visit(Logical::Expressions::Extreme & exp)
+    {
+        std::vector<physical_expression_op_t> arguments;
+        for (auto & argument : exp._arguments) {
+            argument->accept(*this);
+            arguments.push_back(std::move(_translated.top()));
+            _translated.pop();
+        }
+        _translated.push(std::make_unique<Physical::Expressions::Extreme>(exp.getType(), exp._greatest, std::move(arguments)));
+    }
+
+    void visit(Logical::Expressions::IntegerOperation & exp)
+    {
+        traverse(exp);
+
+        auto rightChild = std::move(_translated.top());
+        _translated.pop();
+        auto leftChild = std::move(_translated.top());
+        _translated.pop();
+        _translated.push(std::make_unique<Physical::Expressions::IntegerOperation>(exp.getType(), exp._operation, std::move(leftChild), std::move(rightChild)));
+    }
+
     void visit(Logical::Expressions::LambdaCall & exp)
     {
         auto translate = [this](Logical::Expressions::Expression & e) {

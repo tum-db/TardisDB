@@ -1563,3 +1563,23 @@ machine, against the commit before): `INSERT ... SELECT` and `COPY` of 1 M rows 
 main in place 58 against 41 ms the first time, 20.4 against 19.0 ms when repeated; a branch's first update of them 87
 against 76 ms, its second 66 against 50 ms; deleting them 33 against 28 ms in main and 58 against 53 ms in a branch. The
 log's sync costs about 0.6 ms per statement of one session (2000 single-row statements: 3.9 against 2.7 s).
+
+# CASE, DISTINCT, mode and LATERAL (VALUES ...)
+
+* **Expressions.** `CASE` computes the value of the first condition that is true in its own basic block, so that a
+  division behind a condition cannot fail for the others; `CASE x WHEN v` is `CASE WHEN x = v`. The values take their
+  common type. `greatest` and `least` skip `NULL`s. Shifts take the type of their left side, with the count modulo its bits.
+* **Aggregates.** `f(x) FILTER (WHERE c)` is `f(CASE WHEN c THEN x END)`. `mode` and aggregates of `DISTINCT` values keep a
+  hash map from each value to its count per group and worker; the maps are merged like the groups. Of several most
+  frequent values, `mode` returns the first in its order. `SELECT DISTINCT` is an aggregation by all its columns.
+* **GROUP BY.** A key may be an expression, an alias or a position; a column of a relation comes before an alias of the same
+  name. An expression of the select list equal to a key, apart from the qualifiers of its columns, is the key.
+* **LATERAL (VALUES ...)** joins the relations before it with a temporary table of row numbers; its columns are `CASE`
+  expressions over the row number above the joins, and conditions on them are checked above those.
+* **Limits.** `SELECT DISTINCT` does not read several branches (`VERSION ALL`) or `DIFF`; there is no `DISTINCT ON`, no `trunc(x, n)`, no `FILTER`
+  of `array_agg` and no `IN` or `EXISTS` of a subquery. `floor`, `ceil`, `trunc` and `sign` of a
+  numeric compute in and return double precision. A name in double quotes used to be read as a string; strings take single quotes.
+
+Checks: `test/sql_coverage_test.cpp`, and the plans of such queries run again from JSON (`test/json_plan_test.cpp`). A decision tree
+trained by one recursive query, with all of these in its step, gives the trees of a brute-force reference on the Iris data
+(depths 0, 3 and 20) and on 12 random data sets of 50 to 400 rows.

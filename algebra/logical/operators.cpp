@@ -292,6 +292,12 @@ bool Aggregation::aggregateType(Function function, Sql::SqlType input, Sql::SqlT
         result = Sql::getNumericFullLengthTy(0, false);
         return true;
     }
+    if (function == Function::Mode) {
+        // one of the values, a string as text
+        if (id == ID::ArrayID || id == ID::LambdaID || id == ID::UnknownID) return false;
+        result = id == ID::CharID || id == ID::VarcharID ? Sql::getTextTy(true) : Sql::toNullableTy(input);
+        return true;
+    }
     if (function == Function::ArrayAgg) {
         // an array of the values, or of one dimension more
         if (id == ID::ArrayID) { result = Sql::toNullableTy(input); return true; }
@@ -872,6 +878,23 @@ struct ExpressionIUCollector : public Expressions::ExpressionVisitor {
     void visit(Expressions::Coalesce & exp) override
     {
         for (auto & argument : exp._arguments) argument->accept(*this);
+    }
+
+    void visit(Expressions::Case & exp) override
+    {
+        for (auto & condition : exp._conditions) condition->accept(*this);
+        for (auto & value : exp._values) value->accept(*this);
+    }
+
+    void visit(Expressions::Extreme & exp) override
+    {
+        for (auto & argument : exp._arguments) argument->accept(*this);
+    }
+
+    void visit(Expressions::IntegerOperation & exp) override
+    {
+        exp.getLeftChild().accept(*this);
+        exp.getRightChild().accept(*this);
     }
 
     void visit(Expressions::LambdaCall & exp) override

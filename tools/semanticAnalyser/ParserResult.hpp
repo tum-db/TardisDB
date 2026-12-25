@@ -31,6 +31,7 @@ namespace semanticalAnalysis {
         std::vector<std::string> versionSet;
         std::shared_ptr<SelectStatement> subquery;   // a subquery in FROM, planned as a part of the query
         std::vector<std::string> subqueryColumns;    // the names its alias gives its columns
+        std::vector<std::vector<sqlExpressions::Node>> lateralRows; // of LATERAL ( VALUES ... ), over the relations before it
         bool nullExtended = false;                   // by an outer join with the other relation, on the condition
         sqlExpressions::node_p_t on;
     };
@@ -87,9 +88,10 @@ namespace semanticalAnalysis {
         std::vector<Relation> relations;
         std::vector<std::pair<Column,Column>> joinConditions;
         std::vector<std::pair<Column,std::string>> selections;
-        std::vector<Column> groupBy;
+        std::vector<Column> groupBy; // columns, or expressions (also the position of an item of the select list)
         std::vector<Predicate> predicates;
         sqlExpressions::node_p_t having; // the condition of HAVING, if any
+        bool distinct = false;           // SELECT DISTINCT
     };
     struct UpdateStatement {
         Relation relation;
