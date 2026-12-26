@@ -20,6 +20,8 @@ static constexpr uint64_t numericShifts[19] = {
 
 // strings as values; errors are exceptions
 int32_t castStringToIntegerValue(const char * str, size_t strLen);
+/// An integer of 64 bits; errors name the \p type
+int64_t castStringToLongIntegerValue(const char * str, size_t strLen, const char * type = "bigint");
 int64_t castStringToNumericValue(const char * str, size_t strLen, unsigned len, unsigned precision);
 /// The Julian day number of a date
 uint32_t castStringToDateValue(const char * str, uint32_t strLen);

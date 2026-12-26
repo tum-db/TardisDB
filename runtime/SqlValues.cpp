@@ -56,9 +56,7 @@ value_op_t Value::castString(const std::string & str, SqlType type)
         case SqlType::TypeID::LongIntegerID: {
             // no native LongInteger: a Numeric holds the 64 bits, the type says what they are
             auto value = std::make_unique<Numeric>(type);
-            size_t end = 0;
-            value->value = std::stoll(str, &end);
-            if (end != str.size()) throw InvalidOperationException("invalid longinteger '" + str + "'");
+            value->value = castStringToLongIntegerValue(str.c_str(), str.size());
             return value;
         }
         case SqlType::TypeID::LambdaID: {
@@ -1275,6 +1273,49 @@ value_op_t toColumnValue(value_op_t value, SqlType type)
     return NullableValue::create(std::move(value), false);
 }
 
+std::string numberText(const std::string & literal, SqlType type)
+{
+    using ID = SqlType::TypeID;
+    const bool integer = type.typeID == ID::IntegerID || type.typeID == ID::LongIntegerID;
+    if (!integer && type.typeID != ID::NumericID) return literal;
+    // the digits, the place of the point among them and the exponent
+    const size_t sign = !literal.empty() && (literal[0] == '-' || literal[0] == '+') ? 1 : 0;
+    const size_t e = literal.find_first_of("eE");
+    const std::string mantissa = literal.substr(sign, e == std::string::npos ? e : e - sign);
+    const size_t dot = mantissa.find('.');
+    if (e == std::string::npos && (dot == std::string::npos || !integer)) return literal;
+    std::string digits = mantissa;
+    if (dot != std::string::npos) digits.erase(dot, 1);
+    if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) return literal;
+    long point = static_cast<long>(dot == std::string::npos ? digits.size() : dot);
+    if (e != std::string::npos) {
+        size_t end = 0;
+        const std::string exponent = literal.substr(e + 1);
+        if (exponent.empty() || exponent.size() > 5 || std::isspace(static_cast<unsigned char>(exponent[0]))) return literal;
+        try {
+            point += std::stol(exponent, &end);
+        } catch (const std::exception &) {
+            return literal;
+        }
+        if (end != exponent.size()) return literal;
+    }
+    if (point <= 0) {
+        digits.insert(0, static_cast<size_t>(1 - point), '0');
+        point = 1;
+    }
+    if (static_cast<size_t>(point) > digits.size()) digits.append(point - digits.size(), '0');
+    const std::string text = (literal[0] == '-' ? "-" : "") + digits.substr(0, point);
+    if (!integer) return text + "." + digits.substr(point);
+    if (static_cast<size_t>(point) == digits.size() || digits[point] < '5') return text;
+    // half away from zero, as PostgreSQL rounds a numeric
+    std::string rounded = text;
+    size_t i = rounded.size();
+    while (i > 0 && rounded[i - 1] == '9') rounded[--i] = '0';
+    if (i > 0 && rounded[i - 1] != '-') ++rounded[i - 1];
+    else rounded.insert(i, "1");
+    return rounded;
+}
+
 value_op_t castColumnValue(const std::string & str, SqlType type)
 {
     if (str == nullLiteral) {
@@ -1282,6 +1323,13 @@ value_op_t castColumnValue(const std::string & str, SqlType type)
         return NullableValue::getNull(type);
     }
     return toColumnValue(Value::castString(str, toNotNullableTy(type)), type);
+}
+
+value_op_t castConstant(const std::string & literal, SqlType type)
+{
+    using ID = SqlType::TypeID;
+    const bool number = type.typeID == ID::IntegerID || type.typeID == ID::LongIntegerID || type.typeID == ID::NumericID;
+    return number && literal != nullLiteral ? castColumnValue(numberText(literal, type), type) : castColumnValue(literal, type);
 }
 
 std::string toString(const Value & sqlValue)

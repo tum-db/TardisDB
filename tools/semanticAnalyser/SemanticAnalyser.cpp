@@ -2,6 +2,7 @@
 
 #include "foundations/Database.hpp"
 #include "runtime/SqlValues.hpp"
+#include "foundations/LegacyTypes.hpp"
 #include "foundations/version_management.hpp"
 #include "semanticAnalyser/SemanticalVerifier.hpp"
 
@@ -61,6 +62,22 @@ namespace semanticalAnalysis {
         }
     }
 
+    /// \returns Whether the text is a bigint that is no integer
+    static bool beyondInteger(const std::string & text, Sql::SqlType type) {
+        if (type.typeID != Sql::SqlType::TypeID::IntegerID || text.size() < 10 || text.find_first_not_of("0123456789", text[0] == '-' || text[0] == '+') != std::string::npos) return false;
+        const int64_t value = castStringToLongIntegerValue(text.c_str(), text.size());
+        return value < INT32_MIN || value > INT32_MAX;
+    }
+
+    Expressions::exp_op_t SemanticAnalyser::compareConstant(Expressions::ComparisonMode mode, iu_p_t iu, const std::string & value, Sql::SqlType type) {
+        Expressions::exp_op_t column = std::make_unique<Expressions::Identifier>(iu);
+        if (beyondInteger(value, type)) {
+            type = Sql::getLongIntegerTy(type.nullable);
+            column = Expressions::castIfNeeded(std::move(column), Sql::getLongIntegerTy(iu->sqlType.nullable));
+        }
+        return std::make_unique<Expressions::Comparison>(mode, std::move(column), std::make_unique<Expressions::Constant>(value, type));
+    }
+
     void SemanticAnalyser::construct_selects(AnalyzingContext& context, std::vector<std::pair<Column,std::string>> &selections) {
         // per production the constants that columns equal, for the probes of indexes
         std::map<std::string, std::map<ci_p_t, std::string>> equalities;
@@ -80,16 +97,10 @@ namespace semanticalAnalysis {
                 iu = context.ius[column.table][column.name];
             }
 
-            if (valueString != Native::Sql::nullLiteral) equalities[column.table][iu->columnInformation] = valueString;
+            if (valueString != Native::Sql::nullLiteral && !beyondInteger(valueString, iu->columnInformation->type)) equalities[column.table][iu->columnInformation] = valueString;
 
             // Construct Expression
-            auto constExp = std::make_unique<Expressions::Constant>(valueString, iu->columnInformation->type);
-            auto identifier = std::make_unique<Expressions::Identifier>(iu);
-            std::unique_ptr<Expressions::Comparison> exp = std::make_unique<Expressions::Comparison>(
-                    Expressions::ComparisonMode::eq,
-                    std::move(identifier),
-                    std::move(constExp)
-            );
+            Expressions::exp_op_t exp = compareConstant(Expressions::ComparisonMode::eq, iu, valueString, iu->columnInformation->type);
 
             //Construct the logical Select operator
             std::unique_ptr<Select> select = std::make_unique<Select>(std::move(context.dangling_productions[column.table]), std::move(exp));
@@ -151,14 +162,11 @@ namespace semanticalAnalysis {
 
     Expressions::exp_op_t SemanticAnalyser::predicateExpression(const Predicate & predicate, const std::vector<iu_p_t> & ius) {
         using Expressions::ComparisonMode;
-        auto value = [&](size_t i, const std::string & v) {
+        auto comparison = [&](ComparisonMode mode, size_t i, const std::string & v) {
             // in the type of the column, or of a computed attribute (of a subquery in FROM)
             const iu_p_t iu = ius[i];
             const bool column = iu->iuType == InformationUnit::Type::ColumnRef && iu->columnInformation != nullptr;
-            return std::make_unique<Expressions::Constant>(v, column ? iu->columnInformation->type : Sql::toNotNullableTy(iu->sqlType));
-        };
-        auto comparison = [&](ComparisonMode mode, size_t i, const std::string & v) -> Expressions::exp_op_t {
-            return std::make_unique<Expressions::Comparison>(mode, std::make_unique<Expressions::Identifier>(ius[i]), value(i, v));
+            return compareConstant(mode, iu, v, column ? iu->columnInformation->type : Sql::toNotNullableTy(iu->sqlType));
         };
         auto modeOf = [](const std::string & op) {
             if (op == "<") return ComparisonMode::less;

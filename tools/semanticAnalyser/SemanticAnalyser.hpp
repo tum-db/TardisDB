@@ -55,6 +55,8 @@ namespace semanticalAnalysis {
         static void construct_selects(AnalyzingContext& context, std::vector<std::pair<Column,std::string>> &selections);
         /// A Select per predicate (ranges, row values, IN, <>) over the production of its table
         static void construct_predicates(AnalyzingContext& context, std::vector<Predicate> &predicates);
+        /// Compares the attribute with a constant in its \p type; an integer beyond the type integer as bigints (no integer equals it)
+        static Expressions::exp_op_t compareConstant(Expressions::ComparisonMode mode, iu_p_t iu, const std::string & value, Sql::SqlType type);
         /// The condition of a predicate (IS [NOT] NULL, IN, <>, ranges of columns or of row values) over the attributes of its columns
         static Expressions::exp_op_t predicateExpression(const Predicate & predicate, const std::vector<iu_p_t> & ius);
         /// The columns of the productions of the context; adds the productions they belong to

@@ -322,23 +322,7 @@ void parseText(void * dest, const char * bytes, size_t length, uint64_t typeBits
     const size_t first = text.find_first_not_of(" \t\r\n"), last = text.find_last_not_of(" \t\r\n");
     std::string trimmed = first == std::string::npos ? std::string() : text.substr(first, last - first + 1);
     const std::string message = "invalid input syntax for type " + typeName(type) + ": \"" + text + "\"";
-    // an integer has digits only (the parser of INSERT stops at a point)
-    if (type.typeID == TypeID::IntegerID || type.typeID == TypeID::LongIntegerID) {
-        const size_t digits = (!trimmed.empty() && (trimmed[0] == '-' || trimmed[0] == '+')) ? 1 : 0;
-        if (trimmed.size() == digits || trimmed.find_first_not_of("0123456789", digits) != std::string::npos) throw ArithmeticException(message);
-    }
     try {
-        // a numeric with more digits behind the point than the type is rounded half away from zero, as PostgreSQL does
-        const size_t point = trimmed.find('.');
-        const size_t digits = (point == std::string::npos) ? 0 : trimmed.size() - point - 1;
-        if (type.typeID == TypeID::NumericID && digits > type.numericLayout.precision && digits <= 18) {
-            auto parsed = Native::Sql::Value::castString(trimmed, getNumericTy(18, static_cast<uint8_t>(digits)));
-            int64_t raw = static_cast<const Native::Sql::Numeric &>(*parsed).value, divisor = 1;
-            for (size_t i = type.numericLayout.precision; i < digits; ++i) divisor *= 10;
-            const int64_t rounded = (raw < 0 ? -1 : 1) * ((std::llabs(raw) + divisor / 2) / divisor);
-            Native::Sql::Numeric(type, rounded).store(dest);
-            return;
-        }
         Native::Sql::Value::castString(trimmed, type)->store(dest);
     } catch (const std::exception &) {
         throw ArithmeticException(message);

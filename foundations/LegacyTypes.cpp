@@ -7,6 +7,7 @@
 #include <string>
 
 #include "codegen/LLVMCompat.hpp"
+#include "foundations/exceptions.hpp"
 
 namespace {
 
@@ -97,29 +98,33 @@ bool readTime(Input & in, Time & time) {
     return time.hour < 24 && time.minute < 60 && time.second < 60;
 }
 
-[[noreturn]] void invalid(const char * message, const char *, size_t) { throw message; }
+[[noreturn]] void invalid(const char * message, const char * str, size_t length) {
+    throw ArithmeticException(std::string(message) + ": \"" + std::string(str, length) + "\"");
+}
 
 } // end anonymous namespace
 
-/// The digits up to a point or the end, at most 10
-static uint64_t readInteger(const char * str, size_t length, bool & negative)
+int64_t castStringToLongIntegerValue(const char * str, size_t strLen, const char * type)
 {
-    Input in(str, length);
-    negative = in.negative();
-    if (in.done()) invalid("invalid input syntax for type integer", str, length);
-    uint64_t value = 0;
-    unsigned digits = 0;
-    for (; in.digit(); ++in.at, ++digits) value = value * 10 + static_cast<uint64_t>(*in.at - '0');
-    if (!in.done() && *in.at != '.') invalid("invalid input syntax for type integer", str, length);
-    if (digits > 10) invalid("integer out of range", str, length);
+    Input in(str, strLen);
+    const bool negative = in.negative();
+    int64_t value = 0;
+    bool any = false, overflow = false;
+    for (; in.digit(); ++in.at) {
+        const int64_t digit = *in.at - '0';
+        any = true;
+        overflow |= __builtin_mul_overflow(value, 10, &value) || __builtin_add_overflow(value, negative ? -digit : digit, &value);
+    }
+    if (!any || !in.done()) invalid((std::string("invalid input syntax for type ") + type).c_str(), str, strLen);
+    if (overflow) throw ArithmeticException(std::string(type) + " out of range");
     return value;
 }
 
 int32_t castStringToIntegerValue(const char * str, size_t strLen)
 {
-    bool negative;
-    const int64_t value = static_cast<int64_t>(readInteger(str, strLen, negative));
-    return static_cast<int32_t>(negative ? -value : value);
+    const int64_t value = castStringToLongIntegerValue(str, strLen, "integer");
+    if (value < INT32_MIN || value > INT32_MAX) throw ArithmeticException("integer out of range");
+    return static_cast<int32_t>(value);
 }
 
 cg_i32_t genCastStringToIntegerValueCall(cg_ptr8_t str, cg_size_t strLen)
@@ -137,17 +142,23 @@ int64_t castStringToNumericValue(const char * str, size_t strLen, unsigned, unsi
 {
     Input in(str, strLen);
     const bool negative = in.negative();
-    if (in.done()) invalid("invalid input syntax for type numeric", str, strLen);
     int64_t value = 0;
-    unsigned whole = 0, scale = 0;
-    for (; in.digit(); ++in.at, ++whole) value = value * 10 + (*in.at - '0');
+    bool any = false, overflow = false;
+    auto append = [&](int64_t digit) { overflow |= __builtin_mul_overflow(value, 10, &value) || __builtin_add_overflow(value, digit, &value); };
+    for (; in.digit(); ++in.at, any = true) append(*in.at - '0');
     if (in.skip('.')) {
-        for (; !in.done() && in.end[-1] == '0'; --in.end) { } // zeros at the end add no digits
-        for (; in.digit(); ++in.at, ++scale) value = value * 10 + (*in.at - '0');
+        unsigned scale = 0;
+        for (; in.digit() && scale < precision; ++in.at, ++scale, any = true) append(*in.at - '0');
+        // the first digit that the type does not keep rounds half away from zero, as in PostgreSQL
+        const bool up = in.digit() && *in.at >= '5';
+        for (; in.digit(); ++in.at) any = true;
+        for (; scale < precision; ++scale) append(0);
+        overflow |= up && __builtin_add_overflow(value, 1, &value);
+    } else {
+        for (unsigned i = 0; i < precision; ++i) append(0);
     }
-    if (!in.done()) invalid("invalid input syntax for type numeric", str, strLen);
-    if (whole > 18 || scale > precision) invalid("numeric value with more digits than its type", str, strLen);
-    value *= static_cast<int64_t>(numericShifts[precision - scale]);
+    if (!any || !in.done()) invalid("invalid input syntax for type numeric", str, strLen);
+    if (overflow) throw ArithmeticException("numeric field overflow");
     return negative ? -value : value;
 }
 

@@ -232,7 +232,7 @@ namespace semanticalAnalysis {
                 throw not_null_violation("column '" + column.name + "' is NOT NULL, so it needs a DEFAULT other than NULL, which the existing tuples take");
             if (!nullDefault) {
                 try {
-                    Native::Sql::castColumnValue(stmt->defaultValue, toColumnType(column));
+                    Native::Sql::castConstant(stmt->defaultValue, toColumnType(column));
                 } catch (const std::exception &) {
                     throw semantic_sql_error("'" + stmt->defaultValue + "' is no value of type " + column.type);
                 }
@@ -275,7 +275,7 @@ namespace semanticalAnalysis {
         } else if (stmt->add) {
             const ColumnSpec &spec = stmt->column;
             const Sql::SqlType type = toColumnType(spec);
-            auto defaultValue = stmt->hasDefault ? Native::Sql::castColumnValue(stmt->defaultValue, type) :
+            auto defaultValue = stmt->hasDefault ? Native::Sql::castConstant(stmt->defaultValue, type) :
                                 Native::Sql::NullableValue::getNull(type);
             add_branch_column(*table, branch, spec.name, type, *defaultValue);
             std::cout << "Added column " << spec.name << " to " << stmt->relation.name << " in branch " << branchName << "\n";

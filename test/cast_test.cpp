@@ -35,6 +35,15 @@ namespace {
             return QueryCompiler::execute(sql, *db, "master", [](Native::Sql::SqlTuple *) { });
         }
 
+        std::string error(const std::string & sql) {
+            try {
+                exec(sql);
+            } catch (const std::exception & e) {
+                return std::string(e.what());
+            }
+            return std::string("no error");
+        }
+
         rows_t run(const std::string & sql) {
             rows_t rows;
             std::mutex mutex;
@@ -162,14 +171,6 @@ namespace {
         EXPECT_EQ(run("SELECT id FROM cs WHERE id < 3 AND CAST(c AS boolean);"), (rows_t{"(1)"}));
         EXPECT_EQ(run("SELECT CAST(v AS integer[]) FROM cs WHERE id = 3;"), (rows_t{"({1,2,3})"}));
         // text of no value of the type ends the statement; they are explicit casts only
-        auto error = [&](const std::string & sql) {
-            try {
-                exec(sql);
-            } catch (const std::exception & e) {
-                return std::string(e.what());
-            }
-            return std::string("no error");
-        };
         EXPECT_EQ(error("SELECT CAST(v AS integer) FROM cs WHERE id = 2;"), "invalid input syntax for type integer: \"2026-12-02\"");
         EXPECT_EQ(error("SELECT CAST(t AS integer) FROM cs WHERE id = 1;"), "invalid input syntax for type integer: \" 19.99 \"");
         EXPECT_EQ(error("SELECT CAST(c AS boolean) FROM cs;"), "invalid input syntax for type boolean: \"maybe\"");
@@ -196,16 +197,42 @@ namespace {
         EXPECT_EQ(run("SELECT v FROM ci WHERE id = 7;"), (rows_t{"(1.56)"}));
     }
 
+    TEST_F(CastTest, NumberConstants) {
+        // rounded half away from zero as numerics, not cut off at the point
+        EXPECT_EQ(run("SELECT 1.5::int, 2.5::int, -1.5::int, 1.4::int, CAST(2.7 AS bigint), CAST(99.5 AS integer), .5::int, 12e3::int, 25e-1::int, 1e-3::int;"),
+                  (rows_t{"(2, 3, -2, 1, 3, 100, 1, 12000, 3, 0)"}));
+        EXPECT_EQ(run("SELECT 1.555::numeric(6,2), -1.555::numeric(6,2), '1.555'::numeric(6,2), 1.23456e2::numeric(8,2), CAST(ARRAY[1.5, 2.4] AS integer[]);"),
+                  (rows_t{"(1.56, -1.56, 1.56, 123.46, {2,2})"}));
+        exec("CREATE TABLE constants ( i integer, b bigint, n numeric(6,2), s varchar(20) );");
+        exec("INSERT INTO constants VALUES (1.5, 2.5, 1.555, '1.5'), (-1.5, 1e2, -0.005, 'a long string key 1');");
+        EXPECT_EQ(run("SELECT i, b, n, s FROM constants;"), (rows_t{"(-2, 100, -0.01, a long string key 1)", "(2, 3, 1.56, 1.5)"}));
+        exec("UPDATE constants SET i = 9.5, b = 2.5e0 WHERE i = 2;");
+        exec("INSERT INTO constants (i, b, n) SELECT 4.5, 3.5, 1.005 ORDER BY 1;");
+        EXPECT_EQ(run("SELECT i, b, n FROM constants WHERE i > 0;"), (rows_t{"(10, 3, 1.56)", "(5, 4, 1.01)"}));
+        exec("ALTER TABLE constants ADD COLUMN d integer DEFAULT 1.5;");
+        EXPECT_EQ(run("SELECT count(*) FROM constants WHERE d = 2;"), (rows_t{"(3)"}));
+        // beyond the type: errors, not other numbers
+        for (const char * statement : {"SELECT 3000000000::int;", "SELECT 2147483647.5::int;", "SELECT 1e30::int;", "INSERT INTO constants (i) VALUES (3000000000);", "UPDATE constants SET i = 3000000000;"}) {
+            EXPECT_EQ(error(statement).rfind("integer out of range", 0), 0u) << statement;
+        }
+        EXPECT_EQ(error("SELECT 9223372036854775808::bigint;").rfind("bigint out of range", 0), 0u);
+        // a string is no number with a point for an integer
+        EXPECT_EQ(error("SELECT '1.5'::int;").rfind("invalid input syntax for type integer: \"1.5\"", 0), 0u);
+        // an integer column equals no bigint beyond it
+        exec("INSERT INTO constants (i, b) VALUES (-1294967296, 7);"); // 3000000000 in 32 bits
+        for (const char * index : {"", "CREATE INDEX ON constants (i);"}) {
+            if (*index) exec(index);
+            EXPECT_EQ(run("SELECT count(*) FROM constants WHERE i = 3000000000;"), (rows_t{"(0)"}));
+            EXPECT_EQ(run("SELECT count(*) FROM constants WHERE i < 3000000000;"), (rows_t{"(4)"}));
+            EXPECT_EQ(run("SELECT i FROM constants WHERE i IN (3000000000, 5);"), (rows_t{"(5)"}));
+        }
+        exec("UPDATE constants SET b = 0 WHERE i = 3000000000;");
+        exec("DELETE FROM constants WHERE i = 3000000000;");
+        EXPECT_EQ(run("SELECT b FROM constants WHERE i = -1294967296;"), (rows_t{"(7)"}));
+    }
+
     TEST_F(CastTest, RuntimeErrors) {
         // an overflow, a division by zero and a string too long end the statement with the error of PostgreSQL
-        auto error = [&](const std::string & sql) {
-            try {
-                exec(sql);
-            } catch (const std::exception & e) {
-                return std::string(e.what());
-            }
-            return std::string("no error");
-        };
         EXPECT_EQ(error("SELECT id + 2147483647 FROM ci;"), "integer out of range");
         EXPECT_EQ(error("SELECT CAST(id AS bigint) * 4000000000000000000 FROM ci;"), "bigint out of range");
         EXPECT_EQ(error("SELECT CAST(CAST(id AS bigint) * 1000000000 AS integer) FROM ci;"), "integer out of range");

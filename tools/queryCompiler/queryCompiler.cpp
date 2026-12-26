@@ -13,6 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <deque>
+#include <cmath>
 #include <cstdio>
 #include <mutex>
 #include <cctype>
@@ -3809,7 +3810,15 @@ namespace QueryCompiler {
         if (Sql::equals(plain.type, ci->type, Sql::SqlTypeEqualsMode::WithoutNullable) && id != ID::CharID && id != ID::VarcharID) {
             return Native::Sql::toColumnValue(plain.clone(), ci->type);
         }
-        strings.push_back(Native::Sql::toString(plain));
+        const bool integer = id == ID::IntegerID || id == ID::LongIntegerID;
+        if (integer && plain.type.typeID == ID::DoubleID) {
+            // half to even, as the cast of a plan
+            char text[400];
+            std::snprintf(text, sizeof(text), "%.0f", std::rint(static_cast<const Native::Sql::Double &>(plain).value));
+            strings.push_back(text);
+        } else {
+            strings.push_back(plain.type.typeID == ID::NumericID ? Native::Sql::numberText(Native::Sql::toString(plain), ci->type) : Native::Sql::toString(plain));
+        }
         return Native::Sql::castColumnValue(strings.back(), ci->type);
     }
 

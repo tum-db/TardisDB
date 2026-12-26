@@ -40,19 +40,22 @@ bool isConstantArray(const Node & n)
     return true;
 }
 
-std::string arrayText(const Node & array)
+/// The text of a constant in the type: a number as its cast to a type of numbers (see Native::Sql::numberText)
+std::string literalText(const Node & n, SqlType type) { return n.quoted ? n.value : Native::Sql::numberText(n.value, type); }
+
+std::string arrayText(const Node & array, SqlType element)
 {
     std::string out = "{";
     for (size_t i = 0; i < array.children.size(); ++i) {
         const Node & e = array.children[i];
         if (i > 0) out += ",";
         if (e.kind == Kind::Array) {
-            out += arrayText(e);
+            out += arrayText(e, element);
         } else if (isNullLiteral(e)) {
             out += "NULL";
         } else {
             out += '"';
-            for (char c : e.value) {
+            for (char c : literalText(e, element)) {
                 if (c == '"' || c == '\\') out += '\\';
                 out += c;
             }
@@ -82,7 +85,10 @@ SqlType literalType(const Node & n)
     if (digits == 0) return Sql::getTextTy();
     if (exponent != std::string::npos) return Sql::getDoubleTy();
     if (point != std::string::npos) {
-        uint8_t scale = static_cast<uint8_t>(std::min<size_t>(v.size() - point - 1, 18));
+        // 18 digits, those before the point first
+        const size_t first = v.find_first_of("123456789");
+        const size_t whole = first < point ? std::min<size_t>(point - first, 18) : 0;
+        uint8_t scale = static_cast<uint8_t>(std::min<size_t>(v.size() - point - 1, 18 - whole));
         return Sql::getNumericTy(18, scale);
     }
     try {
@@ -118,14 +124,15 @@ exp_op_t ExpressionAnalyser::constant(const Node & n, SqlType type)
         if (type.typeID == TypeID::UnknownID) return std::make_unique<Expressions::NullConstant>();
         return std::make_unique<Expressions::Constant>(Native::Sql::nullLiteral, Sql::toNullableTy(type));
     }
-    std::string text = n.kind == Kind::Array ? arrayText(n) : n.value;
     SqlType notNull = Sql::toNotNullableTy(type);
+    std::string text = n.kind == Kind::Array ? arrayText(n, isArray(type) ? Sql::getElementTy(type) : Sql::getTextTy()) : literalText(n, type);
+    const std::string & written = n.kind == Kind::Array ? text : n.value;
     try {
         Native::Sql::Value::castString(text, notNull); // fail here, not when the plan is translated
     } catch (const std::exception & e) {
-        throw semantic_sql_error(std::string(e.what()) + " (the constant '" + text + "' as " + typeText(type) + ")");
+        throw semantic_sql_error(std::string(e.what()) + " (the constant '" + written + "' as " + typeText(type) + ")");
     } catch (const char * e) {
-        throw semantic_sql_error(std::string(e) + " (the constant '" + text + "' as " + typeText(type) + ")");
+        throw semantic_sql_error(std::string(e) + " (the constant '" + written + "' as " + typeText(type) + ")");
     }
     return std::make_unique<Expressions::Constant>(text, notNull);
 }
@@ -1083,10 +1090,8 @@ exp_op_t ExpressionAnalyser::analyseCondition(const Node & n)
 
 exp_op_t ExpressionAnalyser::analyseValue(const Node & n, SqlType target, const std::string & column)
 {
-    // a constant in the type of the column; a decimal one for a number in its own, which the cast rounds
-    SqlType own = isLiteral(n) ? literalType(n) : Sql::getUnknownTy();
-    bool decimal = isLiteral(n) && !n.quoted && (own.typeID == TypeID::NumericID || own.typeID == TypeID::DoubleID) && isNumber(target);
-    exp_op_t e = analyse(n, (isLiteral(n) && !decimal) || n.kind == Kind::Array || n.kind == Kind::Lambda ? &target : nullptr);
+    // a constant in the type of the column
+    exp_op_t e = analyse(n, isLiteral(n) || n.kind == Kind::Array || n.kind == Kind::Lambda ? &target : nullptr);
     SqlType type = e->getType();
     if (type.typeID == TypeID::UnknownID) return coerce(std::move(e), target, "column '" + column + "'");
     if (Sql::Casts::canCast(type, target, Sql::Casts::Context::Assignment)) {

@@ -402,9 +402,7 @@ value_op_t LongInteger::clone() const {
 
 value_op_t LongInteger::castString(const std::string & str) {
     // signed, unlike the cast of strings at run time
-    size_t end = 0;
-    LongInteger::value_type raw = std::stoll(str, &end);
-    if (end != str.size()) throw InvalidOperationException("invalid longinteger '" + str + "'");
+    LongInteger::value_type raw = castStringToLongIntegerValue(str.c_str(), str.size());
     llvm::Value * value = cg_value_type(raw);
     value_op_t sqlValue( new LongInteger(value) );
     return sqlValue;

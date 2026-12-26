@@ -473,9 +473,15 @@ value_op_t toColumnValue(value_op_t value, SqlType type);
 /// passes as text like the other constants; no literal spells it, as it starts with a zero byte
 inline const std::string nullLiteral("\0NULL", 5);
 
+/// \returns The constant of a statement as castString() reads it for \p type: 1.5 as an integer is 2, as the numeric it is cast to the type; 1e3 is 1000; any other text as it is
+std::string numberText(const std::string & literal, SqlType type);
+
 /// \returns The value of \p str for a column of \p type (see toColumnValue()); nullLiteral is NULL,
 /// which a column of a type that is not nullable does not take (std::invalid_argument)
 value_op_t castColumnValue(const std::string & str, SqlType type);
+
+/// \returns castColumnValue() of a constant of a statement, a number as its cast to the type (see numberText()); a varchar points into \p literal
+value_op_t castConstant(const std::string & literal, SqlType type);
 
 /// \returns The Value associated with a NullableValue or the Value itself
 const Value & getAssociatedValue(const Value & value);

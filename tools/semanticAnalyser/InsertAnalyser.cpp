@@ -63,7 +63,7 @@ namespace semanticalAnalysis {
             for (size_t i = 0; i < cis.size(); i++) {
                 if (row[i] == Native::Sql::nullLiteral && !cis[i]->type.nullable)
                     throw not_null_violation("null value in column '" + cis[i]->columnName + "', which is NOT NULL");
-                sqlvalues.emplace_back(cis[i], Native::Sql::castColumnValue(row[i], cis[i]->type));
+                sqlvalues.emplace_back(cis[i], Native::Sql::castConstant(row[i], cis[i]->type));
             }
             tuples.push_back(complete_tuple(*table, std::move(sqlvalues)).release());
         };

@@ -417,8 +417,7 @@ namespace semanticalAnalysis {
         };
         for (auto & [column, value] : selections) {
             iu_p_t iu = resolve(column);
-            _context.joinedPredicates.push_back(std::make_unique<Expressions::Comparison>(Expressions::ComparisonMode::eq,
-                    std::make_unique<Expressions::Identifier>(iu), std::make_unique<Expressions::Constant>(value, Sql::toNotNullableTy(iu->sqlType))));
+            _context.joinedPredicates.push_back(compareConstant(Expressions::ComparisonMode::eq, iu, value, Sql::toNotNullableTy(iu->sqlType)));
         }
         for (auto & predicate : predicates) {
             if (predicate.op == "expr") {
@@ -829,11 +828,7 @@ namespace semanticalAnalysis {
 
         for (auto &[column, valueString] : stmt->selections) {
             iu_p_t iu = aggregation->getColumnIU(column.name);
-            aggregation->addPredicate(std::make_unique<Expressions::Comparison>(
-                    Expressions::ComparisonMode::eq,
-                    std::make_unique<Expressions::Identifier>(iu),
-                    std::make_unique<Expressions::Constant>(valueString, iu->columnInformation->type)
-            ));
+            aggregation->addPredicate(compareConstant(Expressions::ComparisonMode::eq, iu, valueString, iu->columnInformation->type));
         }
         // the columns of conditions: those that every branch has
         auto resolve = [&](const std::string &binding, const std::string &name) -> iu_p_t {
@@ -938,11 +933,7 @@ namespace semanticalAnalysis {
         }
         for (auto &[column, valueString] : stmt->selections) {
             iu_p_t iu = diff->getColumnIU(column.name);
-            diff->addPredicate(std::make_unique<Expressions::Comparison>(
-                    Expressions::ComparisonMode::eq,
-                    std::make_unique<Expressions::Identifier>(iu),
-                    std::make_unique<Expressions::Constant>(valueString, iu->columnInformation->type)
-            ));
+            diff->addPredicate(compareConstant(Expressions::ComparisonMode::eq, iu, valueString, iu->columnInformation->type));
         }
         const auto columnNames = diffColumnNames(*table, relation);
         auto resolve = [&](const std::string &binding, const std::string &name) -> iu_p_t {
